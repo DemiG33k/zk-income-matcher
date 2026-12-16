@@ -10,3 +10,4 @@ keys/
 .DS_Store
 Thumbs.db
 *.log
+ui/.env.local

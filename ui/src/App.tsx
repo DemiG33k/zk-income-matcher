@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import type { WorkerDebugLog } from '../../src/proofWorkerTypes.js';
+import { DEPLOYMENT_CONFIG } from './config/deployment.js';
 import { DebugConsole } from './components/DebugConsole.js';
 import { LandlordView, ListingParams } from './components/LandlordView.js';
 import { TenantView } from './components/TenantView.js';
@@ -13,9 +14,9 @@ export const App: React.FC = () => {
   const [params, setParams] = useState<ListingParams>({
     listingId: search.get('l') ?? '1042',
     rentThreshold: search.get('r') ?? '1500',
-    zkAppAddress: search.get('z') ?? '',
-    oraclePublicKey: search.get('o') ?? '',
-    graphqlUrl: search.get('g') ?? '',
+    zkAppAddress: search.get('z') || DEPLOYMENT_CONFIG.zkAppAddress,
+    oraclePublicKey: search.get('o') || DEPLOYMENT_CONFIG.oraclePublicKey,
+    graphqlUrl: search.get('g') || DEPLOYMENT_CONFIG.graphqlUrl,
   });
 
   const pushLog = useCallback((entry: WorkerDebugLog) => {
@@ -57,6 +58,11 @@ export const App: React.FC = () => {
           <h1 className="brand-title">ZK-Income Matcher</h1>
           <p className="brand-sub">Mina Protocol &bull; Private 3x Rent Proof</p>
         </div>
+        <span className={`status-badge ${params.zkAppAddress && params.graphqlUrl ? "verified" : "unverified"}`}>
+          {params.zkAppAddress && params.graphqlUrl
+            ? `Live: ${DEPLOYMENT_CONFIG.network || "devnet"}`
+            : "Local Demo"}
+        </span>
       </header>
 
       <nav className="role-tabs" aria-label="Role switcher">

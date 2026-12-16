@@ -77,10 +77,14 @@ export const TenantView: React.FC<{
     setError(null);
     setBusy(true);
     try {
+      const devOraclePriv = (
+        import.meta as { env?: Record<string, string | undefined> }
+      ).env?.VITE_DEV_ORACLE_PRIVATE_KEY;
       const signed = await workerClientRef.current.attestOracle({
         accountId: 'uk_openbanking_ais_01',
         tenantPublicKey: wallet.publicKey,
         mockMonthlyIncome: Number(mockSalary || 0),
+        oraclePrivateKey: devOraclePriv || undefined,
       });
       setAttestation(signed);
     } catch (e) {

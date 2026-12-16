@@ -2,11 +2,11 @@ import {
   AccountUpdate,
   Cache,
   Field,
+  fetchAccount,
   Mina,
   PrivateKey,
   PublicKey,
   UInt64,
-  fetchAccount,
   setNumberOfWorkers,
 } from 'o1js';
 import {
@@ -90,38 +90,107 @@ export function signProvedTransaction(
   return tx.toJSON();
 }
 
+interface ZkCacheManifestEntry {
+  persistentId: string;
+  uniqueId: string;
+  size?: number;
+}
+
 async function createBrowserCacheAdapter(
   cacheName: string
 ): Promise<Cache | undefined> {
-  const cachesApi = (globalThis as Record<string, unknown>).caches as
+  const globals = globalThis as Record<string, unknown>;
+  const cachesApi = globals.caches as
     | {
         open(name: string): Promise<{
           keys(): Promise<Array<{ url: string }>>;
-          match(req: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | undefined>;
+          match(
+            req: string
+          ): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | undefined>;
           put(req: string, res: unknown): Promise<void>;
         }>;
       }
     | undefined;
-  const ResponseCtor = (globalThis as Record<string, unknown>).Response as
-    | (new (body: Uint8Array) => unknown)
+  const ResponseCtor = globals.Response as
+    | (new (
+        body: Uint8Array,
+        init?: { headers?: Record<string, string> }
+      ) => unknown)
     | undefined;
+  const fetchFn = globals.fetch as
+    | ((input: string) => Promise<{
+        ok: boolean;
+        status: number;
+        json(): Promise<unknown>;
+        arrayBuffer(): Promise<ArrayBuffer>;
+      }>)
+    | undefined;
+  const origin = (globals.location as { origin?: string } | undefined)?.origin;
 
-  if (!cachesApi || !ResponseCtor) {
+  if (!cachesApi && !origin) {
     return undefined;
   }
 
   const memoryMap = new Map<string, Uint8Array>();
-  const cacheStorage = await cachesApi.open(cacheName).catch(() => undefined);
+  const cacheStorage = cachesApi
+    ? await cachesApi.open(cacheName).catch(() => undefined)
+    : undefined;
 
   if (cacheStorage) {
     const requests = await cacheStorage.keys().catch(() => []);
     for (const req of requests) {
-      const path = new URL(req.url).pathname;
-      const res = await cacheStorage.match(path).catch(() => undefined);
+      const pathname = new URL(req.url).pathname;
+      const res = await cacheStorage.match(pathname).catch(() => undefined);
       if (res) {
         const buf = await res.arrayBuffer().catch(() => undefined);
-        if (buf) memoryMap.set(path, new Uint8Array(buf));
+        if (buf) memoryMap.set(pathname, new Uint8Array(buf));
       }
+    }
+  }
+
+  if (fetchFn && origin && origin !== 'null') {
+    try {
+      const manifestRes = await fetchFn(`${origin}/zk-cache/manifest.json`);
+      if (manifestRes.ok) {
+        const entries = (await manifestRes.json()) as ZkCacheManifestEntry[];
+        let loaded = 0;
+        for (const entry of entries) {
+          const key = `/${entry.persistentId}/${entry.uniqueId}`;
+          if (memoryMap.has(key)) {
+            loaded++;
+            continue;
+          }
+          const fileRes = await fetchFn(
+            `${origin}/zk-cache/${encodeURIComponent(entry.persistentId)}`
+          );
+          if (!fileRes.ok) {
+            console.warn(
+              `[zk-cache] Failed to fetch ${entry.persistentId} (HTTP ${fileRes.status})`
+            );
+            continue;
+          }
+          const bytes = new Uint8Array(await fileRes.arrayBuffer());
+          memoryMap.set(key, bytes);
+          loaded++;
+          if (cacheStorage && ResponseCtor) {
+            await cacheStorage
+              .put(
+                key,
+                new ResponseCtor(bytes.slice(), {
+                  headers: { 'Content-Type': 'application/octet-stream' },
+                })
+              )
+              .catch(() => undefined);
+          }
+        }
+        console.log(`[zk-cache] Ready: ${loaded}/${entries.length} artifacts loaded.`);
+      } else {
+        console.warn(
+          `[zk-cache] manifest.json unavailable (HTTP ${manifestRes.status}).`
+        );
+      }
+    } catch (err) {
+      console.warn('[zk-cache] Preload error:', err);
     }
   }
 
@@ -129,14 +198,25 @@ async function createBrowserCacheAdapter(
     canWrite: true,
     debug: false,
     read({ persistentId, uniqueId }) {
-      return memoryMap.get(`/${persistentId}/${uniqueId}`);
+      const key = `/${persistentId}/${uniqueId}`;
+      const hit = memoryMap.get(key);
+      if (!hit) {
+        console.warn('[zk-cache] MISS:', key);
+      }
+      return hit;
     },
     write({ persistentId, uniqueId }, data) {
       const key = `/${persistentId}/${uniqueId}`;
-      memoryMap.set(key, data);
-      if (cacheStorage) {
+      const copy = data.slice();
+      memoryMap.set(key, copy);
+      if (cacheStorage && ResponseCtor) {
         void cacheStorage
-          .put(key, new ResponseCtor(data))
+          .put(
+            key,
+            new ResponseCtor(copy.slice(), {
+              headers: { 'Content-Type': 'application/octet-stream' },
+            })
+          )
           .catch(() => undefined);
       }
     },
@@ -243,6 +323,8 @@ export class ProofWorkerEngine {
         Mina.setActiveInstance(Network);
         this.configuredNetworkUrl = graphqlUrl;
       }
+      await fetchAccount({ publicKey: zkAppPublicKey });
+      await fetchAccount({ publicKey: senderPublicKey });
       return;
     }
 

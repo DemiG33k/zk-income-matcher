@@ -23,7 +23,9 @@
     "lint": "npx eslint src/* --fix",
     "clear-cache": "npx rimraf cache/* !cache/README.md && npx rimraf cache.json && echo \"Cache cleared successfully!\"",
     "ui:dev": "npm --prefix ui run dev",
-    "ui:build": "npm --prefix ui run build"
+    "ui:build": "npm --prefix ui run build",
+    "deploy:keygen": "npm run build && node build/src/deploy.js --keygen",
+    "deploy:devnet": "npm run build && node build/src/deploy.js"
   },
   "devDependencies": {
     "@babel/preset-env": "^7.16.4",
@@ -38,7 +40,7 @@
     "typescript": "^5.4.5"
   },
   "peerDependencies": {
-    "o1js": "^2.*"
+    "o1js": "^3.1.0"
   },
   "engines": {
     "node": ">=18.14.0"
