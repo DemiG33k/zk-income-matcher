@@ -1,17 +1,15 @@
 import {
   Field,
-  SmartContract,
-  method,
+  Group,
+  Provable,
   PublicKey,
   Signature,
+  SmartContract,
+  State,
   Struct,
-  Provable,
+  method,
+  state,
 } from 'o1js';
-
-export class VerificationSuccessfulEvent extends Struct({
-  listingId: Field,
-  tenantPublicKey: PublicKey,
-}) {}
 
 export class PrivateIncomeWitness extends Struct({
   monthlyIncome: Field,
@@ -19,14 +17,20 @@ export class PrivateIncomeWitness extends Struct({
   oracleSignature: Signature,
 }) {}
 
-let activeWitness: PrivateIncomeWitness | null = null;
+export class VerificationSuccessfulEvent extends Struct({
+  listingId: Field,
+  tenantPublicKey: PublicKey,
+  minTimestamp: Field,
+}) {}
+
+let activePrivateWitness: PrivateIncomeWitness | null = null;
 
 export function setPrivateIncomeWitness(witness: PrivateIncomeWitness): void {
-  activeWitness = witness;
+  activePrivateWitness = witness;
 }
 
 export function clearPrivateIncomeWitness(): void {
-  activeWitness = null;
+  activePrivateWitness = null;
 }
 
 export async function withPrivateIncomeWitness<T>(
@@ -42,49 +46,84 @@ export async function withPrivateIncomeWitness<T>(
 }
 
 export class IncomeMatcher extends SmartContract {
+  @state(PublicKey) oraclePublicKey = State<PublicKey>();
+
   events = {
     VerificationSuccessful: VerificationSuccessfulEvent,
   };
 
+  /**
+   * One-time initialization of the trusted Open Banking Oracle public key.
+   * Rejects re-initialization once set to prevent unauthorized key rotation.
+   */
+  @method async initOracle(initialOraclePublicKey: PublicKey) {
+    const currentOracle = this.oraclePublicKey.getAndRequireEquals();
+    currentOracle
+      .equals(PublicKey.empty())
+      .assertTrue('Oracle public key is already initialized');
+    initialOraclePublicKey
+      .equals(PublicKey.empty())
+      .assertFalse('Oracle public key cannot be empty');
+
+    this.oraclePublicKey.set(initialOraclePublicKey);
+  }
+
+  /**
+   * Proves in zero knowledge that:
+   * 1. The transaction sender owns tenantPublicKey.
+   * 2. The pinned on-chain Oracle signed (monthlyIncome, timestamp, tenantPublicKey).
+   * 3. The bank attestation timestamp is >= minTimestamp (freshness check).
+   * 4. monthlyIncome >= rentThreshold * 3.
+   */
   @method async verifyIncome(
     rentThreshold: Field,
     listingId: Field,
-    oraclePublicKey: PublicKey
+    minTimestamp: Field
   ) {
-    const { monthlyIncome, timestamp, oracleSignature } = Provable.witness(
-      PrivateIncomeWitness,
-      () => {
-        if (!activeWitness) {
-          throw new Error(
-            'PrivateIncomeWitness is not set. Wrap proving in withPrivateIncomeWitness().'
-          );
-        }
-        return activeWitness;
-      }
+    const trustedOracle = this.oraclePublicKey.getAndRequireEquals();
+    const isOracleEmpty = trustedOracle.equals(PublicKey.empty());
+    isOracleEmpty.assertFalse('Trusted oracle public key is not configured');
+    const safeOracleKey = Provable.if(
+      isOracleEmpty,
+      PublicKey.fromGroup(Group.generator),
+      trustedOracle
     );
 
-    const tenantPublicKey = this.sender.getAndRequireSignature();
+    const sender = this.sender.getAndRequireSignature();
 
-    const isValidOracleSig = oracleSignature.verify(oraclePublicKey, [
-      monthlyIncome,
-      timestamp,
-      ...tenantPublicKey.toFields(),
+    const witness = Provable.witness(PrivateIncomeWitness, () => {
+      if (!activePrivateWitness) {
+        throw new Error(
+          'Missing PrivateIncomeWitness: call withPrivateIncomeWitness() before proving.'
+        );
+      }
+      return activePrivateWitness;
+    });
+
+    const isValidSignature = witness.oracleSignature.verify(safeOracleKey, [
+      witness.monthlyIncome,
+      witness.timestamp,
+      ...sender.toFields(),
     ]);
-    isValidOracleSig.assertTrue('Invalid oracle income signature');
-    timestamp.assertGreaterThan(Field(0));
+    isValidSignature.assertTrue('Invalid oracle signature');
 
-    const maxCurrencyBound = Field(1n << 64n);
-    monthlyIncome.assertLessThan(maxCurrencyBound);
-    rentThreshold.assertLessThan(maxCurrencyBound);
+    witness.timestamp.assertGreaterThanOrEqual(
+      minTimestamp,
+      'Income attestation has expired'
+    );
 
     const requiredIncome = rentThreshold.mul(3);
-    monthlyIncome.assertGreaterThanOrEqual(requiredIncome);
+    witness.monthlyIncome.assertGreaterThanOrEqual(
+      requiredIncome,
+      'Monthly income is below 3x rent threshold'
+    );
 
     this.emitEvent(
       'VerificationSuccessful',
       new VerificationSuccessfulEvent({
         listingId,
-        tenantPublicKey,
+        tenantPublicKey: sender,
+        minTimestamp,
       })
     );
   }

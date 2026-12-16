@@ -32,6 +32,7 @@ export interface ProveIncomeRequestPayload {
   zkAppAddress: string;
   rentThreshold: string;
   listingId: string;
+  minTimestamp?: string;
   feePayerPublicKey?: string;
   fee?: string;
   graphqlUrl?: string;

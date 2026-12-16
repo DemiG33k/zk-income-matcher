@@ -96,6 +96,12 @@ describe('Mobile ZK Proof Worker & Client', () => {
       tenant,
       { mockMonthlyIncome: 5400 }
     );
+
+    const initTx = await Mina.transaction(deployer, async () => {
+      await zkApp.initOracle(attestation.oraclePublicKey);
+    });
+    await initTx.prove();
+    await initTx.sign([deployer.key]).send();
     const serializedAttestation = OracleService.serialize(attestation);
 
     const stages: ProofProgressStage[] = [];
@@ -169,6 +175,12 @@ describe('Mobile ZK Proof Worker & Client', () => {
     await deployTx.sign([deployer.key, zkAppKey]).send();
 
     const oracle = new OracleService(PrivateKey.random());
+
+    const initTx = await Mina.transaction(deployer, async () => {
+      await zkApp.initOracle(oracle.publicKey);
+    });
+    await initTx.prove();
+    await initTx.sign([deployer.key]).send();
     const att1 = OracleService.serialize(
       await oracle.attestFromOpenBanking('acc_1', tenant, {
         mockMonthlyIncome: 5000,

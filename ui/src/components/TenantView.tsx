@@ -107,6 +107,7 @@ export const TenantView: React.FC<{
         zkAppAddress: activeZkApp,
         rentThreshold: params.rentThreshold || '1500',
         listingId: params.listingId || '1042',
+        minTimestamp: String(Date.now() - 30 * 24 * 60 * 60 * 1000),
         feePayerPublicKey: wallet.publicKey,
         senderPrivateKey: wallet.demoPrivateKey,
         graphqlUrl: isLiveNetwork ? params.graphqlUrl : undefined,

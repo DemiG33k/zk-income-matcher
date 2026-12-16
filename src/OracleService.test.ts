@@ -182,11 +182,17 @@ describe('OracleService', () => {
       applicant,
       { mockMonthlyIncome: 4800 }
     );
+
+    const initTx = await Mina.transaction(deployer, async () => {
+      await zkApp.initOracle(attestation.oraclePublicKey);
+    });
+    await initTx.prove();
+    await initTx.sign([deployer.key]).send();
     const witness = OracleService.toPrivateIncomeWitness(attestation);
 
     await withPrivateIncomeWitness(witness, async () => {
       const tx = await Mina.transaction(applicant, async () => {
-        await zkApp.verifyIncome(Field(1500), Field(2026), oracle.publicKey);
+        await zkApp.verifyIncome(Field(1500), Field(2026), Field(0));
       });
       await tx.prove();
       await tx.sign([applicant.key]).send();

@@ -234,7 +234,8 @@ export class ProofWorkerEngine {
     graphqlUrl: string | undefined,
     proofsEnabled: boolean,
     senderPublicKey: PublicKey,
-    zkAppPublicKey: PublicKey
+    zkAppPublicKey: PublicKey,
+    oraclePublicKey: PublicKey
   ): Promise<void> {
     if (graphqlUrl) {
       if (this.configuredNetworkUrl !== graphqlUrl) {
@@ -245,13 +246,26 @@ export class ProofWorkerEngine {
       return;
     }
 
+    let accountExistsOnActiveInstance = false;
+    try {
+      Mina.getAccount(zkAppPublicKey);
+      accountExistsOnActiveInstance = true;
+    } catch {
+      accountExistsOnActiveInstance = false;
+    }
+
+    if (accountExistsOnActiveInstance) {
+      (this as unknown as { activeLocalZkApp?: PublicKey }).activeLocalZkApp = undefined;
+      return;
+    }
+
     if (!this.localChain) {
       this.localChain = await Mina.LocalBlockchain({ proofsEnabled });
       Mina.setActiveInstance(this.localChain);
     }
 
     const faucet = this.localChain.testAccounts[0];
-    const zkAppKeyBase58 = zkAppPublicKey.toBase58();
+    const zkAppKeyBase58 = `${zkAppPublicKey.toBase58()}:${oraclePublicKey.toBase58()}`;
 
     if (!this.deployedLocalZkApps.has(zkAppKeyBase58)) {
       const zkAppPriv = PrivateKey.random();
@@ -266,7 +280,14 @@ export class ProofWorkerEngine {
       });
       await setupTx.prove();
       await setupTx.sign([faucet.key, zkAppPriv]).send();
-      this.deployedLocalZkApps.add(targetAddr.toBase58());
+
+      const initTx = await Mina.transaction(faucet, async () => {
+        const zkApp = new IncomeMatcher(targetAddr);
+        await zkApp.initOracle(oraclePublicKey);
+      });
+      await initTx.prove();
+      await initTx.sign([faucet.key]).send();
+      this.deployedLocalZkApps.add(zkAppKeyBase58);
       (this as unknown as { activeLocalZkApp: PublicKey }).activeLocalZkApp = targetAddr;
     }
   }
@@ -316,7 +337,8 @@ export class ProofWorkerEngine {
         payload.graphqlUrl,
         proofsEnabled,
         senderPublicKey,
-        requestedZkApp
+        requestedZkApp,
+        attestation.oraclePublicKey
       );
       const zkAppPublicKey = payload.graphqlUrl
         ? requestedZkApp
@@ -358,7 +380,7 @@ export class ProofWorkerEngine {
               await zkApp.verifyIncome(
                 Field(payload.rentThreshold),
                 Field(payload.listingId),
-                attestation.oraclePublicKey
+                Field(payload.minTimestamp ?? '0')
               );
             }
           );
