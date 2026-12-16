@@ -1,52 +1,37 @@
 # ZK-Income Matcher
 
-Privacy-preserving rental affordability verification built on **Mina Protocol** and **o1js** (v3.x / Mesa-compatible). Tenants prove in zero knowledge that their verified monthly income meets or exceeds **3× the landlord's monthly rent threshold** without disclosing their exact salary, bank balance, employer, or transaction history.
+Privacy-preserving rental income verification built on **Mina Protocol** (`o1js 3.1.0`). Tenants generate a client-side zero-knowledge proof inside a Web Worker proving their Open Banking verified monthly salary is at least **3x** a landlord's rent threshold—without exposing their exact salary, bank transactions, or account details on-chain.
 
 ---
 
-## Key Features
+## Live Mina Devnet Deployment
 
-* **Zero-Knowledge Affordability Circuit (`IncomeMatcher`):** Enforces `monthlyIncome >= rentThreshold * 3` inside an `o1js` `SmartContract` `@method`, keeping `monthlyIncome`, `timestamp`, and the oracle's cryptographic `Signature` strictly as private circuit witnesses.
-* **Identity & Replay Protection:** Authenticates the applicant via `this.sender.getAndRequireSignature()` and verifies a Mina `Signature` bound to `(incomeAmount, timestamp, tenantPublicKey)`, preventing signature replay across different wallets or tampered timestamps.
-* **Open Banking Oracle Bridge (`OracleService`):** Parses Open Banking account credit feeds, averages verified `SALARY` credits, and signs attestations formatted for direct ingestion by the `IncomeMatcher` circuit.
-* **Mobile-First Web Worker Prover (`ProofWorkerEngine` & `ProofWorkerClient`):**
-  * Offloads `IncomeMatcher.compile()` and Pickles SNARK proof generation to a background Dedicated Web Worker so the mobile UI stays responsive.
-  * Caps WASM Rayon worker threads (`1` on iOS Safari and ≤4 GB RAM mobile Chrome; max `2` on higher-RAM devices) to prevent mobile WebKit/Chrome WASM linear-heap out-of-memory crashes.
-  * Caches prover/verifier keys in browser `CacheStorage` and automatically terminates idle workers after a configurable timeout so mobile browsers reclaim `WebAssembly.Memory`.
-  * Scrubs private income witnesses and oracle signatures from memory immediately after proof generation.
-* **Landlord & Tenant Mobile Web App (`ui/`):**
-  * **Landlord Portal:** Set `listingId` and `rentThreshold`, generate a shareable URL and scannable SVG QR code, and inspect live **Verified / Unverified** status via local receipts or Mina GraphQL `VerificationSuccessful` events.
-  * **Tenant Portal:** Guided 3-step flow supporting **Auro Wallet** (browser extension and mobile deep link) or an ephemeral **Demo Wallet**, Open Banking attestation signing, live worker stage progress, and an on-screen **Debug Console**.
+`ui/src/config/deployment.ts` is preconfigured with the live Devnet contract:
+
+| Parameter | Value |
+| :--- | :--- |
+| **Network** | Mina Devnet (Mesa-compatible) |
+| **zkApp Address** | `B62qq5SSqL8zqKw3nfhTmD3xsQS4qRgSkUSKkzQ2NYRq2FspPWQY4Qx` |
+| **Pinned Oracle Public Key** | `B62qqCXCeJnXbUekb6RaBAUGfreN8VWgrKePmK7vmK8r4NBLh2weFf7` |
+| **GraphQL RPC** | `https://mina-devnet-graphql.aurowallet.com/graphql` |
+| **Archive RPC** | `https://mina-devnet-archive.aurowallet.com/graphql` |
+| **Explorer** | [View on Minascan](https://minascan.io/devnet/account/B62qq5SSqL8zqKw3nfhTmD3xsQS4qRgSkUSKkzQ2NYRq2FspPWQY4Qx) |
 
 ---
 
-## Architecture
+## Architecture & Security Model
 
-```text
-┌───────────────────┐     Shareable URL / QR Code      ┌──────────────────────────┐
-│  Landlord Portal  │ ───────────────────────────────▶ │      Tenant Portal       │
-│  (rentThreshold,  │   ?mode=tenant&l=1042&r=1500     │  (Auro / Demo Wallet)    │
-│    listingId)     │                                  └────────────┬─────────────┘
-└─────────▲─────────┘                                               │
-          │                                                         ▼
-          │                                            ┌──────────────────────────┐
-          │                                            │  Open Banking Oracle     │
-          │                                            │  Signs (income, ts, pk)  │
-          │                                            └────────────┬─────────────┘
-          │                                                         │ Private Witness
-          │                                                         ▼
-          │                                            ┌──────────────────────────┐
-          │                                            │  Background Web Worker   │
-          │                                            │  IncomeMatcher.prove()   │
-          │                                            │  (Scrubs salary & sig)   │
-          │                                            └────────────┬─────────────┘
-          │                                                         │ ZkappCommand + Proof
-          │                                                         ▼
-          │        Queries VerificationSuccessful      ┌──────────────────────────┐
-          └─────────────────────────────────────────── │  Mina Protocol Network   │
-                    (listingId, tenantPublicKey)       │  (IncomeMatcher zkApp)   │
-                                                       └──────────────────────────┘
-```
+* **Smart Contract (`src/IncomeMatcher.ts`):**
+  * **On-Chain Oracle Pinning:** Stores a trusted `oraclePublicKey` on-chain via a one-time `initOracle` method (`PublicKey.empty()` guard blocks re-initialization).
+  * **Attestation Freshness:** Enforces `timestamp >= minTimestamp` inside the circuit to reject expired bank attestations.
+  * **3x Rent Verification:** Proves `monthlyIncome >= rentThreshold * 3` privately and emits a `VerificationSuccessful` event containing only the tenant's public key, rent threshold, and attestation timestamp.
+* **Open Banking Oracle (`src/OracleService.ts`):**
+  * Aggregates verified `SALARY` credits from Open Banking transaction records and signs `(tenantPublicKey, monthlyIncome, timestamp)` using Mina Schnorr signatures.
+* **Mobile-First Proof Worker (`src/proofWorker.ts`):**
+  * Caps WASM Rayon worker threads safely on iOS Safari and low-RAM mobile browsers, scrubs private income witnesses from memory immediately after proving, and terminates idle workers to reclaim WASM heap.
+  * **Browser ZK Cache (`/zk-cache/`):** Vite serves precomputed Kimchi SRS, Lagrange basis, and Pickles circuit artifacts from `./cache` into browser `CacheStorage`, bypassing disabled web WASM Lagrange generation and accelerating startup.
+* **Deployment Pipeline (`src/deploy.ts`):**
+  * Generates gitignored keypairs (`keys/devnet-keys.json`), compiles with filesystem caching (`./cache`), caches signed transactions (`keys/signed-deploy-tx.json`), deploys `IncomeMatcher`, pins the oracle public key, and exports public defaults to `ui/src/config/deployment.ts`.
 
 ---
 
@@ -55,95 +40,80 @@ Privacy-preserving rental affordability verification built on **Mina Protocol** 
 ```text
 zk-income-matcher/
 ├── src/
-│   ├── IncomeMatcher.ts        # o1js SmartContract & @method verifyIncome circuit
-│   ├── IncomeMatcher.test.ts   # Circuit constraint & Pickles SNARK proving tests
-│   ├── OracleService.ts        # Open Banking parser & Mina cryptographic signer
-│   ├── OracleService.test.ts   # Attestation & tampering rejection tests
-│   ├── proofWorkerTypes.ts     # Typed Web Worker message & progress protocol
-│   ├── proofWorker.ts          # Off-chain prover engine, mobile RAM cap & cache adapter
-│   ├── proofWorkerClient.ts    # Main-thread worker controller & idle memory cleanup
-│   ├── proofWorker.test.ts     # Worker thread capping, progress & lifecycle tests
-│   └── index.ts                # Public library exports
-├── ui/
-│   ├── src/
-│   │   ├── components/
-│   │   │   ├── LandlordView.tsx  # Threshold config, QR generator & verification badge
-│   │   │   ├── TenantView.tsx    # 3-step wallet, oracle & ZK worker flow
-│   │   │   └── DebugConsole.tsx  # Live main/worker telemetry & log exporter
-│   │   ├── services/
-│   │   │   ├── auroWallet.ts     # Auro Wallet browser/mobile deep-link integration
-│   │   │   └── minaVerifier.ts   # On-chain GraphQL event & receipt verification
-│   │   ├── utils/
-│   │   │   ├── qrCode.tsx        # Zero-dependency Reed-Solomon SVG QR encoder
-│   │   │   └── clipboard.ts      # Clipboard API + HTTP fallback helper
-│   │   ├── worker/
-│   │   │   └── zkWorker.ts       # Dedicated Web Worker entrypoint
-│   │   ├── App.tsx
-│   │   ├── main.tsx
-│   │   └── styles.css
-│   ├── index.html
-│   ├── tsconfig.json
-│   └── vite.config.ts            # Cross-Origin Isolation (COOP/COEP/CORP) middleware
-├── package.json
-└── tsconfig.json
+│   ├── IncomeMatcher.ts         # o1js 3.1.0 zkApp circuit & security constraints
+│   ├── IncomeMatcher.test.ts    # Circuit, security, and full Pickles SNARK tests
+│   ├── OracleService.ts         # Open Banking salary aggregation & Schnorr signer
+│   ├── OracleService.test.ts    # Oracle attestation & tamper-resistance tests
+│   ├── proofWorker.ts           # Mobile-aware Web Worker proving engine & cache loader
+│   ├── proofWorkerClient.ts     # Main-thread worker lifecycle & progress bridge
+│   ├── proofWorker.test.ts      # Worker thread-cap, witness scrubbing & idle tests
+│   └── deploy.ts                # Devnet keygen, cached compilation & 2-step deploy script
+└── ui/
+    ├── vite.config.ts           # COOP/COEP headers & /zk-cache artifact server
+    └── src/
+        ├── App.tsx              # Landlord / Tenant router & live network status
+        ├── config/deployment.ts # Active Devnet contract & RPC defaults
+        └── components/          # Landlord QR generator, Tenant prover & DebugConsole
 ```
 
 ---
 
-## Getting Started
-
-### Prerequisites
-* **Node.js** `>= 20`
-* **npm** `>= 10`
+## Quick Start
 
 ### 1. Install Dependencies
+
 ```bash
 npm install
 npm --prefix ui install
 ```
 
-### 2. Compile & Run All Tests
-Builds the TypeScript smart contract, oracle, and worker modules, then executes all 12 unit and Pickles SNARK integration tests (`proofsEnabled: true` and `false`):
+### 2. Compile Circuit & Run Test Suite
+
+Running the test suite (or `npm run deploy:devnet`) generates the `./cache` directory required by the browser worker:
+
 ```bash
 npm test
 ```
 
-### 3. Build & Run the Web Interface
+### 3. Build & Run the Web UI
+
 ```bash
-npm run build
 npm run ui:build
 npm run ui:dev
 ```
-Vite serves the frontend on port `5174` (`http://localhost:5174`).
+
+* Open `http://localhost:5174/` (or `http://<LAN-IP>:5174/` on your local network).
+* Connect **Auro Wallet** switched to **Devnet** (funded with at least `0.2` Testnet MINA for transaction fees).
+* *(Optional)* To test local attestation signing against the pinned Devnet oracle in development, add your oracle private key to `ui/.env.local` (gitignored):
+  ```env
+  VITE_DEV_ORACLE_PRIVATE_KEY=<ORACLE_PRIVATE_KEY>
+  ```
 
 ---
 
-## Cross-Origin Isolation & `SharedArrayBuffer`
+## Deploying Your Own Contract Instance
 
-`o1js` WebAssembly proving relies on `SharedArrayBuffer`, which requires `window.crossOriginIsolated === true`. `ui/vite.config.ts` automatically injects the required `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Embedder-Policy: require-corp`, and `Cross-Origin-Resource-Policy: cross-origin` headers on all responses.
+1. **Generate Deployer, zkApp, and Oracle keypairs** (saved to gitignored `keys/devnet-keys.json`):
+   ```bash
+   npm run deploy:keygen
+   ```
+2. **Fund the printed `Deployer Address`** with at least `2.5` Testnet MINA from the [Mina Testnet Faucet](https://faucet.minaprotocol.com/) (select **Devnet**).
+3. **Deploy `IncomeMatcher` and pin the Oracle on-chain:**
+   ```bash
+   npm run deploy:devnet
+   ```
+4. **Rebuild the UI** to embed your new contract address and oracle key into `ui/src/config/deployment.ts`:
+   ```bash
+   npm run ui:build && npm run ui:dev
+   ```
 
-* **Localhost / SSH Tunnel:** Open `http://localhost:5174` (or forward via `ssh -L 5174:localhost:5174 user@host`) for an automatic browser secure context.
-* **Mobile Devices (iOS Safari / Android Chrome):** Expose port `5174` over **HTTPS** (such as via a Cloudflare Tunnel) before scanning the Landlord QR code on a phone.
-* **LAN IP Testing in Desktop Chrome:** If opening over plain `http://192.168.x.x:5174`, add the origin to `chrome://flags/#unsafely-treat-insecure-origin-as-secure` and fully restart Chrome.
+### Custom RPC Configuration (Optional)
 
----
+Create a `.env` file in the repository root to override default endpoints or fees:
 
-## Shareable Link Query Parameters
-
-Landlord verification links support pre-filling listing and Mina network settings via URL query parameters:
-
-| Parameter | Description | Example |
-| :--- | :--- | :--- |
-| `mode` | Opens directly in `tenant` or `landlord` view | `tenant` |
-| `l` | Property `listingId` (`Field`) | `1042` |
-| `r` | Monthly `rentThreshold` (`Field`) | `1500` |
-| `z` | Deployed `IncomeMatcher` zkApp `PublicKey` | `B62q...` |
-| `o` | Trusted Oracle `PublicKey` | `B62q...` |
-| `g` | Mina GraphQL endpoint URL (enables live network submission) | `https://...` |
-
----
-
-## Security Notes
-
-* **Production Oracle Deployment:** `OracleService` includes a deterministic mock fetcher for local testing and CI. In production, host `OracleService` inside an isolated backend service integrated with a regulated Open Banking Account Information Service (AIS) provider (e.g., TrueLayer, Plaid, Yapily) or pair it with a zkTLS / TLSNotary proof so raw banking credentials never touch the oracle.
-* **Transaction Signing:** Production frontends should never supply `senderPrivateKey`; delegate transaction signing exclusively to **Auro Wallet** (`window.mina.sendTransaction`).
+```env
+MINA_NETWORK=devnet
+MINA_GRAPHQL_URL=[https://mina-devnet-graphql.aurowallet.com/graphql](https://mina-devnet-graphql.aurowallet.com/graphql)
+MINA_ARCHIVE_URL=[https://mina-devnet-archive.aurowallet.com/graphql](https://mina-devnet-archive.aurowallet.com/graphql)
+MINA_TX_FEE=0.1
+```
