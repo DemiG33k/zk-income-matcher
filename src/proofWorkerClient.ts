@@ -1,11 +1,13 @@
 import type { SignedIncomeAttestationJSON } from './OracleService.js';
 import type {
   AttestOraclePayload,
-  WorkerDebugLog,
+  FetchEventsPayload,
   MobileMemoryConfig,
+  OnChainVerificationEvent,
   ProofProgressCallback,
   ProveIncomeRequestPayload,
   ProveIncomeResult,
+  WorkerDebugLog,
   WorkerInboundMessage,
   WorkerOutboundMessage,
 } from './proofWorkerTypes.js';
@@ -113,7 +115,10 @@ export class ProofWorkerClient {
 
     w.onerror = (err) => {
       console.error('[ZK Worker Error]', err);
-      const detail = (err as { error?: Error }).error?.stack || err.message || 'Web Worker crashed';
+      const detail =
+        (err as { error?: Error }).error?.stack ||
+        err.message ||
+        'Web Worker crashed';
       const failure = new Error(detail);
       for (const [, entry] of this.pending) {
         entry.reject(failure);
@@ -190,6 +195,24 @@ export class ProofWorkerClient {
     };
   }
 
+  async fetchVerificationEvents(
+    payload: FetchEventsPayload,
+    onProgress?: ProofProgressCallback
+  ): Promise<OnChainVerificationEvent[]> {
+    const res = await this.sendRequest(
+      (requestId) => ({
+        type: 'FETCH_EVENTS',
+        requestId,
+        payload,
+      }),
+      onProgress
+    );
+    if (res.type !== 'EVENTS_FETCHED') {
+      throw new Error(`Unexpected worker response: ${res.type}`);
+    }
+    return res.events;
+  }
+
   async generateProof(
     payload: ProveIncomeRequestPayload,
     onProgress?: ProofProgressCallback
@@ -227,10 +250,6 @@ export class ProofWorkerClient {
     return res.transactionHash;
   }
 
-  /**
-   * Full mobile workflow: compiles circuit, generates ZK proof off-chain,
-   * signs via mobile wallet callback, and submits transaction with progress updates.
-   */
   async proveSignAndSubmit(
     payload: ProveIncomeRequestPayload,
     signWithWallet: (provedTransactionJson: string) => Promise<string>,
@@ -252,10 +271,6 @@ export class ProofWorkerClient {
     };
   }
 
-  /**
-   * Terminates the Web Worker immediately so mobile Safari/Chrome
-   * reclaims the entire WASM linear memory buffer.
-   */
   releaseMemory(): void {
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);

@@ -4,14 +4,16 @@ export interface DeploymentConfig {
   archiveUrl: string;
   zkAppAddress: string;
   oraclePublicKey: string;
+  minOracleVersion: string;
   deployedAt: string;
 }
 
 export const DEPLOYMENT_CONFIG: DeploymentConfig = {
   network: "devnet",
   graphqlUrl: "https://mina-devnet-graphql.aurowallet.com/graphql",
-  archiveUrl: "https://api.minascan.io/archive/devnet/v1/graphql",
-  zkAppAddress: "B62qq5SSqL8zqKw3nfhTmD3xsQS4qRgSkUSKkzQ2NYRq2FspPWQY4Qx",
-  oraclePublicKey: "B62qqCXCeJnXbUekb6RaBAUGfreN8VWgrKePmK7vmK8r4NBLh2weFf7",
-  deployedAt: "2026-12-16T21:43:51.652Z",
+  archiveUrl: "https://mina-devnet-archive.aurowallet.com/graphql",
+  zkAppAddress: "B62qoPjGDju6GsVHboC4HeHjXpmP4wRSjsLn47cwchNSmnnVCVDSS2n",
+  oraclePublicKey: "B62qqzcSYsiHuZ2NaExDKGvDrUPTQNoawG4JzuQMzWkXMh6SLFV1uWa",
+  minOracleVersion: "1",
+  deployedAt: "2026-12-18T21:22:56.739Z",
 };

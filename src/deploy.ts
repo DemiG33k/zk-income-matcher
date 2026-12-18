@@ -16,12 +16,12 @@ const DEFAULT_GRAPHQL_URLS = [
 
 const DEFAULT_ARCHIVE_URLS = [
   'https://mina-devnet-archive.aurowallet.com/graphql',
+  'https://api.minascan.io/archive/devnet/v1/graphql',
 ];
 
 const KEYS_FILE = path.resolve('keys/devnet-keys.json');
 const CACHED_DEPLOY_TX_FILE = path.resolve('keys/signed-deploy-tx.json');
 const UI_CONFIG_FILE = path.resolve('ui/src/config/deployment.ts');
-const UI_ENV_LOCAL_FILE = path.resolve('ui/.env.local');
 
 type SignedTx = ReturnType<
   Awaited<ReturnType<typeof Mina.transaction>>['sign']
@@ -35,6 +35,8 @@ interface StoredKeys {
   zkAppPublicKey: string;
   oraclePrivateKey: string;
   oraclePublicKey: string;
+  adminPrivateKey: string;
+  adminPublicKey: string;
   createdAt: string;
 }
 
@@ -60,7 +62,9 @@ function loadOrGenerateKeys(): StoredKeys {
 
   let existing: Partial<StoredKeys> = {};
   if (fs.existsSync(KEYS_FILE)) {
-    existing = JSON.parse(fs.readFileSync(KEYS_FILE, 'utf8')) as Partial<StoredKeys>;
+    existing = JSON.parse(
+      fs.readFileSync(KEYS_FILE, 'utf8')
+    ) as Partial<StoredKeys>;
   }
 
   const deployerPrivStr =
@@ -75,10 +79,15 @@ function loadOrGenerateKeys(): StoredKeys {
     process.env.ORACLE_PRIVATE_KEY ||
     existing.oraclePrivateKey ||
     PrivateKey.random().toBase58();
+  const adminPrivStr =
+    process.env.ADMIN_PRIVATE_KEY ||
+    existing.adminPrivateKey ||
+    PrivateKey.random().toBase58();
 
   const deployerKey = PrivateKey.fromBase58(deployerPrivStr);
   const zkAppKey = PrivateKey.fromBase58(zkAppPrivStr);
   const oracleKey = PrivateKey.fromBase58(oraclePrivStr);
+  const adminKey = PrivateKey.fromBase58(adminPrivStr);
 
   const keys: StoredKeys = {
     network: process.env.MINA_NETWORK || 'devnet',
@@ -88,6 +97,8 @@ function loadOrGenerateKeys(): StoredKeys {
     zkAppPublicKey: zkAppKey.toPublicKey().toBase58(),
     oraclePrivateKey: oracleKey.toBase58(),
     oraclePublicKey: oracleKey.toPublicKey().toBase58(),
+    adminPrivateKey: adminKey.toBase58(),
+    adminPublicKey: adminKey.toPublicKey().toBase58(),
     createdAt: existing.createdAt || new Date().toISOString(),
   };
 
@@ -183,7 +194,7 @@ function writeUiDeploymentConfig(params: {
   archiveUrl: string;
   zkAppAddress: string;
   oraclePublicKey: string;
-  oraclePrivateKey: string;
+  minOracleVersion: string;
 }): void {
   fs.mkdirSync(path.dirname(UI_CONFIG_FILE), { recursive: true });
 
@@ -193,6 +204,7 @@ function writeUiDeploymentConfig(params: {
   archiveUrl: string;
   zkAppAddress: string;
   oraclePublicKey: string;
+  minOracleVersion: string;
   deployedAt: string;
 }
 
@@ -202,16 +214,11 @@ export const DEPLOYMENT_CONFIG: DeploymentConfig = {
   archiveUrl: ${JSON.stringify(params.archiveUrl)},
   zkAppAddress: ${JSON.stringify(params.zkAppAddress)},
   oraclePublicKey: ${JSON.stringify(params.oraclePublicKey)},
+  minOracleVersion: ${JSON.stringify(params.minOracleVersion)},
   deployedAt: ${JSON.stringify(new Date().toISOString())},
 };
 `;
   fs.writeFileSync(UI_CONFIG_FILE, tsContent);
-
-  fs.writeFileSync(
-    UI_ENV_LOCAL_FILE,
-    `VITE_DEV_ORACLE_PRIVATE_KEY=${params.oraclePrivateKey}\n`,
-    { mode: 0o600 }
-  );
 }
 
 async function main(): Promise<void> {
@@ -221,10 +228,11 @@ async function main(): Promise<void> {
   const keys = loadOrGenerateKeys();
 
   console.log('\n=== ZK-Income Matcher Mina Keypair Configuration ===');
-  console.log(`Keys saved to:      ${KEYS_FILE} (gitignored)`);
+  console.log(`Keys saved to:      ${KEYS_FILE} (mode 0600, gitignored)`);
   console.log(`Deployer Address:   ${keys.deployerPublicKey}`);
   console.log(`zkApp Address:      ${keys.zkAppPublicKey}`);
-  console.log(`Oracle Public Key:  ${keys.oraclePublicKey}\n`);
+  console.log(`Oracle Public Key:  ${keys.oraclePublicKey}`);
+  console.log(`Admin Public Key:   ${keys.adminPublicKey}\n`);
 
   if (keygenOnly) {
     console.log('Fund the Deployer Address with >= 2.5 Testnet MINA via:');
@@ -244,7 +252,11 @@ async function main(): Promise<void> {
   const archiveEndpoints = Array.from(
     new Set([primaryArchive, ...DEFAULT_ARCHIVE_URLS])
   );
-  const fee = Number(process.env.MINA_TX_FEE || '0.1') * 1e9;
+  const feeMina = Number(process.env.MINA_TX_FEE || '0.1');
+  if (!Number.isFinite(feeMina) || feeMina <= 0) {
+    throw new Error(`Invalid MINA_TX_FEE: ${process.env.MINA_TX_FEE}`);
+  }
+  const fee = feeMina * 1e9;
 
   const Network = Mina.Network({
     mina: graphqlEndpoints,
@@ -257,9 +269,12 @@ async function main(): Promise<void> {
   const zkAppKey = PrivateKey.fromBase58(keys.zkAppPrivateKey);
   const zkAppPublicKey = PublicKey.fromBase58(keys.zkAppPublicKey);
   const oraclePublicKey = PublicKey.fromBase58(keys.oraclePublicKey);
+  const adminPublicKey = PublicKey.fromBase58(keys.adminPublicKey);
 
   console.log(`Checking deployer balance on ${primaryGraphql}...`);
-  const { account, error } = await fetchAccount({ publicKey: deployerPublicKey });
+  const { account, error } = await fetchAccount({
+    publicKey: deployerPublicKey,
+  });
   if (error) {
     console.error('fetchAccount RPC warning:', error);
   }
@@ -276,7 +291,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  console.log(`Deployer balance: ${balanceMina.toFixed(3)} MINA (nonce: ${account.nonce.toString()})`);
+  console.log(
+    `Deployer balance: ${balanceMina.toFixed(3)} MINA (nonce: ${account.nonce.toString()})`
+  );
   console.log('Compiling IncomeMatcher circuit (using ./cache)...');
   const compileStart = Date.now();
   const { verificationKey } = await IncomeMatcher.compile({
@@ -290,7 +307,7 @@ async function main(): Promise<void> {
   const zkApp = new IncomeMatcher(zkAppPublicKey);
 
   if (!existingZkApp.account) {
-    console.log('\n[1/2] Preparing zkApp deployment transaction...');
+    console.log('\nPreparing atomic deploy + initialize transaction...');
     let signedDeploy: SignedTx | undefined;
 
     if (fs.existsSync(CACHED_DEPLOY_TX_FILE)) {
@@ -298,11 +315,15 @@ async function main(): Promise<void> {
         fs.readFileSync(CACHED_DEPLOY_TX_FILE, 'utf8')
       ) as {
         zkAppPublicKey: string;
+        oraclePublicKey: string;
+        adminPublicKey: string;
         nonce: string;
         txJson: string;
       };
       if (
         cached.zkAppPublicKey === keys.zkAppPublicKey &&
+        cached.oraclePublicKey === keys.oraclePublicKey &&
+        cached.adminPublicKey === keys.adminPublicKey &&
         cached.nonce === account.nonce.toString()
       ) {
         console.log('Loaded cached signed deploy TX from keys/signed-deploy-tx.json');
@@ -320,6 +341,7 @@ async function main(): Promise<void> {
         async () => {
           AccountUpdate.fundNewAccount(deployerPublicKey);
           await zkApp.deploy();
+          await zkApp.initialize(oraclePublicKey, adminPublicKey);
         }
       );
       await deployTx.prove();
@@ -330,19 +352,22 @@ async function main(): Promise<void> {
         JSON.stringify(
           {
             zkAppPublicKey: keys.zkAppPublicKey,
+            oraclePublicKey: keys.oraclePublicKey,
+            adminPublicKey: keys.adminPublicKey,
             nonce: account.nonce.toString(),
             txJson,
           },
           null,
           2
-        )
+        ),
+        { mode: 0o600 }
       );
       console.log(
-        `Saved signed deploy TX (${(Buffer.byteLength(txJson) / 1024).toFixed(1)} KB) to keys/signed-deploy-tx.json`
+        `Saved signed atomic deploy TX (${(Buffer.byteLength(txJson) / 1024).toFixed(1)} KB) to keys/signed-deploy-tx.json`
       );
     }
 
-    const sentDeploy = await sendWithRetry(signedDeploy, 'Deploy TX', {
+    const sentDeploy = await sendWithRetry(signedDeploy, 'Atomic deploy+init TX', {
       graphqlUrl: primaryGraphql,
       deployerPublicKey: keys.deployerPublicKey,
       checkAlreadyConfirmed: async () => {
@@ -352,7 +377,7 @@ async function main(): Promise<void> {
     });
 
     if (sentDeploy) {
-      console.log(`Deploy TX hash: ${sentDeploy.hash}`);
+      console.log(`Deploy+init TX hash: ${sentDeploy.hash}`);
       console.log('Waiting for Devnet block inclusion (usually 2–4 mins)...');
       await sentDeploy.wait();
     } else {
@@ -363,63 +388,27 @@ async function main(): Promise<void> {
         if (res.account) break;
       }
     }
-    console.log('zkApp account deployed on-chain.');
+    console.log('zkApp account deployed and initialized on-chain.');
   } else {
-    console.log('\n[1/2] zkApp account already exists on-chain, skipping deploy.');
+    console.log('\nzkApp account already exists on-chain; verifying pinned keys...');
   }
 
   await fetchAccount({ publicKey: zkAppPublicKey });
-  const currentOracle = zkApp.oraclePublicKey.get();
+  const onChainOracle = zkApp.oraclePublicKey.get();
+  const onChainAdmin = zkApp.adminPublicKey.get();
+  const onChainVersion = zkApp.oracleVersion.get();
 
-  if (currentOracle.equals(PublicKey.empty()).toBoolean()) {
-    console.log('\n[2/2] Pinning trusted Oracle PublicKey on-chain...');
-    const initTx = await Mina.transaction(
-      { sender: deployerPublicKey, fee },
-      async () => {
-        await zkApp.initOracle(oraclePublicKey);
-      }
+  if (!onChainAdmin.equals(adminPublicKey).toBoolean()) {
+    throw new Error(
+      `On-chain admin key mismatch! Expected ${keys.adminPublicKey}, got ${onChainAdmin.toBase58()}`
     );
-    await initTx.prove();
-    const signedInit = initTx.sign([deployerKey]);
-
-    const sentInit = await sendWithRetry(signedInit, 'initOracle TX', {
-      graphqlUrl: primaryGraphql,
-      deployerPublicKey: keys.deployerPublicKey,
-      checkAlreadyConfirmed: async () => {
-        await fetchAccount({ publicKey: zkAppPublicKey });
-        return !zkApp.oraclePublicKey.get().equals(PublicKey.empty()).toBoolean();
-      },
-    });
-
-    if (sentInit) {
-      console.log(`initOracle TX hash: ${sentInit.hash}`);
-      console.log('Waiting for Devnet block inclusion...');
-      try {
-        await sentInit.wait();
-      } catch (waitErr) {
-        console.warn("wait() hit transient RPC error, polling on-chain oracle state instead...");
-        for (let i = 0; i < 24; i++) {
-          await sleep(10_000);
-          await fetchAccount({ publicKey: zkAppPublicKey });
-          if (!zkApp.oraclePublicKey.get().equals(PublicKey.empty()).toBoolean()) {
-            break;
-          }
-        }
-      }
-    } else {
-      console.log('Waiting for on-chain oracle state confirmation...');
-      for (let i = 0; i < 24; i++) {
-        await sleep(10_000);
-        await fetchAccount({ publicKey: zkAppPublicKey });
-        if (!zkApp.oraclePublicKey.get().equals(PublicKey.empty()).toBoolean()) {
-          break;
-        }
-      }
-    }
-    console.log('Oracle PublicKey pinned on-chain.');
-  } else {
-    console.log(
-      `\n[2/2] Oracle already pinned on-chain: ${currentOracle.toBase58()}`
+  }
+  if (onChainOracle.equals(PublicKey.empty()).toBoolean()) {
+    throw new Error('On-chain oraclePublicKey is empty — aborting (do not use this deployment).');
+  }
+  if (!onChainOracle.equals(oraclePublicKey).toBoolean()) {
+    console.warn(
+      `WARNING: On-chain oracle key (${onChainOracle.toBase58()}) differs from keys/devnet-keys.json (${keys.oraclePublicKey}) — e.g. rotated via admin key.`
     );
   }
 
@@ -428,15 +417,14 @@ async function main(): Promise<void> {
     graphqlUrl: primaryGraphql,
     archiveUrl: primaryArchive,
     zkAppAddress: keys.zkAppPublicKey,
-    oraclePublicKey: keys.oraclePublicKey,
-    oraclePrivateKey: keys.oraclePrivateKey,
+    oraclePublicKey: onChainOracle.toBase58(),
+    minOracleVersion: onChainVersion.toString(),
   });
 
   console.log('\n=== Deployment Complete ===');
-  console.log(`Updated UI config: ${UI_CONFIG_FILE}`);
-  console.log(`Explorer URL:      https://minascan.io/devnet/account/${keys.zkAppPublicKey}`);
-  console.log('\nRebuild UI to activate live Devnet defaults:');
-  console.log('  npm run ui:build && npm run ui:dev\n');
+  console.log(`Updated UI config: ${UI_CONFIG_FILE} (public keys only; no ui/.env.local written)`);
+  console.log(`Oracle Version:    ${onChainVersion.toString()}`);
+  console.log(`Explorer URL:      https://minascan.io/devnet/account/${keys.zkAppPublicKey}\n`);
 }
 
 main().catch((err) => {

@@ -11,3 +11,5 @@ keys/
 Thumbs.db
 *.log
 ui/.env.local
+keys-archive-*/
+*.env

@@ -1,7 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { SignedIncomeAttestationJSON } from '../../../src/OracleService.js';
 import { ProofWorkerClient, WorkerLike } from '../../../src/proofWorkerClient.js';
 import type { ProofProgressEvent, WorkerDebugLog } from '../../../src/proofWorkerTypes.js';
+import { DEPLOYMENT_CONFIG } from '../config/deployment.js';
 import {
   ConnectedWallet,
   broadcastWithAuro,
@@ -9,8 +10,79 @@ import {
   getAuroMobileDeepLink,
   isAuroInstalled,
 } from '../services/auroWallet.js';
-import { saveLocalVerificationReceipt } from '../services/minaVerifier.js';
+import {
+  formatPenceAsPounds,
+  poundsToPenceString,
+} from '../services/minaVerifier.js';
 import { ListingParams } from './LandlordView.js';
+
+const BUILD_ENV = (
+  import.meta as { env?: { DEV?: boolean; VITE_ORACLE_API_URL?: string } }
+).env;
+const IS_DEV_BUILD = BUILD_ENV?.DEV === true;
+const ORACLE_API_BASE = (BUILD_ENV?.VITE_ORACLE_API_URL ?? '').replace(/\/+$/, '');
+const UNSIGNED_INT_RE = /^\d+$/;
+
+function parseAndValidateAttestation(
+  rawJson: string,
+  expectedTenantPublicKey: string,
+  expectedOraclePublicKey: string
+): SignedIncomeAttestationJSON {
+  const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+  const requiredFields = [
+    'monthlyIncome',
+    'timestamp',
+    'expiresAt',
+    'nonce',
+    'tenantPublicKey',
+    'signature',
+    'oraclePublicKey',
+  ] as const;
+
+  for (const field of requiredFields) {
+    if (typeof parsed[field] !== 'string' || !parsed[field]) {
+      throw new Error(`Attestation missing valid string field: ${field}`);
+    }
+  }
+
+  const att: SignedIncomeAttestationJSON = {
+    monthlyIncome: parsed.monthlyIncome as string,
+    timestamp: parsed.timestamp as string,
+    expiresAt: parsed.expiresAt as string,
+    nonce: parsed.nonce as string,
+    tenantPublicKey: parsed.tenantPublicKey as string,
+    signature: parsed.signature as string,
+    oraclePublicKey: parsed.oraclePublicKey as string,
+  };
+
+  if (
+    !UNSIGNED_INT_RE.test(att.monthlyIncome) ||
+    !UNSIGNED_INT_RE.test(att.timestamp) ||
+    !UNSIGNED_INT_RE.test(att.expiresAt) ||
+    !UNSIGNED_INT_RE.test(att.nonce)
+  ) {
+    throw new Error('Attestation numeric fields must be unsigned integer strings.');
+  }
+
+  const ts = BigInt(att.timestamp);
+  const exp = BigInt(att.expiresAt);
+  if (exp <= ts) {
+    throw new Error('Attestation expiresAt must be greater than timestamp.');
+  }
+  if (BigInt(Date.now()) > exp) {
+    throw new Error('Attestation has already expired.');
+  }
+  if (att.tenantPublicKey !== expectedTenantPublicKey) {
+    throw new Error('Attestation is bound to a different tenant Mina address.');
+  }
+  if (att.oraclePublicKey !== expectedOraclePublicKey) {
+    throw new Error(
+      'Attestation oracle public key does not match the pinned contract oracle.'
+    );
+  }
+
+  return att;
+}
 
 export const TenantView: React.FC<{
   params: ListingParams;
@@ -18,9 +90,9 @@ export const TenantView: React.FC<{
   onDebugLog?: (log: WorkerDebugLog) => void;
 }> = ({ params, onProofVerified, onDebugLog }) => {
   const [wallet, setWallet] = useState<ConnectedWallet | null>(null);
-  const [mockSalary, setMockSalary] = useState('5200');
   const [attestation, setAttestation] =
     useState<SignedIncomeAttestationJSON | null>(null);
+  const [attestationInput, setAttestationInput] = useState('');
   const [progress, setProgress] = useState<ProofProgressEvent | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -33,16 +105,34 @@ export const TenantView: React.FC<{
         new Worker(new URL('../worker/zkWorker.ts', import.meta.url), {
           type: 'module',
         }) as unknown as WorkerLike,
-      memoryConfig: { idleTimeoutMs: 45_000, useBrowserCache: true },
+      memoryConfig: {
+        idleTimeoutMs: 45_000,
+        useBrowserCache: true,
+        allowDemoWallet: IS_DEV_BUILD,
+      },
       onProgress: (ev) => {
-        onDebugLog?.({ source: 'worker', level: 'info', message: `[${ev.stage}] ${ev.progress}% - ${ev.message}`, timestamp: new Date().toISOString() });
+        onDebugLog?.({
+          source: 'worker',
+          level: 'info',
+          message: `[${ev.stage}] ${ev.progress}% - ${ev.message}`,
+          timestamp: new Date().toISOString(),
+        });
         setProgress(ev);
       },
       onDebugLog,
     });
     workerClientRef.current = client;
     return () => client.releaseMemory();
-  }, []);
+  }, [onDebugLog]);
+
+  const requiredMinLabel = useMemo(() => {
+    try {
+      const pence = BigInt(poundsToPenceString(params.rentThreshold));
+      return formatPenceAsPounds((pence * 3n).toString());
+    } catch {
+      return '—';
+    }
+  }, [params.rentThreshold]);
 
   const handleConnectAuro = async () => {
     setError(null);
@@ -54,8 +144,7 @@ export const TenantView: React.FC<{
   };
 
   const handleConnectDemoWallet = async () => {
-    onDebugLog?.({ source: 'main', level: 'info', message: 'Clicked Use Demo Wallet', timestamp: new Date().toISOString() });
-    if (!workerClientRef.current) return;
+    if (!IS_DEV_BUILD || !workerClientRef.current) return;
     setError(null);
     setBusy(true);
     try {
@@ -72,25 +161,50 @@ export const TenantView: React.FC<{
     }
   };
 
-  const handleConnectBankOracle = async () => {
-    if (!wallet || !workerClientRef.current) return;
+  const handleFetchServerAttestation = async () => {
+    if (!wallet) return;
     setError(null);
     setBusy(true);
     try {
-      const devOraclePriv = (
-        import.meta as { env?: Record<string, string | undefined> }
-      ).env?.VITE_DEV_ORACLE_PRIVATE_KEY;
-      const signed = await workerClientRef.current.attestOracle({
-        accountId: 'uk_openbanking_ais_01',
-        tenantPublicKey: wallet.publicKey,
-        mockMonthlyIncome: Number(mockSalary || 0),
-        oraclePrivateKey: devOraclePriv || undefined,
+      const res = await fetch(`${ORACLE_API_BASE}/api/oracle/attest`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ tenantPublicKey: wallet.publicKey }),
       });
-      setAttestation(signed);
+      if (!res.ok) {
+        const body = await res.text().catch(() => '');
+        throw new Error(
+          `Oracle API returned HTTP ${res.status}${body ? `: ${body.slice(0, 160)}` : ' (server-side oracle endpoint not running yet).'}`
+        );
+      }
+      const rawText = await res.text();
+      const validated = parseAndValidateAttestation(
+        rawText,
+        wallet.publicKey,
+        DEPLOYMENT_CONFIG.oraclePublicKey
+      );
+      setAttestation(validated);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleImportAttestation = () => {
+    if (!wallet) return;
+    setError(null);
+    try {
+      const validated = parseAndValidateAttestation(
+        attestationInput,
+        wallet.publicKey,
+        DEPLOYMENT_CONFIG.oraclePublicKey
+      );
+      setAttestation(validated);
+      setAttestationInput('');
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -99,61 +213,45 @@ export const TenantView: React.FC<{
     setError(null);
     setBusy(true);
 
-    const activeZkApp =
-      params.zkAppAddress ||
-      'B62qiy32p8kAKnny8ZFwoMhYpBppM1DWVCqAPBYNcXnsAHhnfAAuXgg';
-    const isLiveNetwork = Boolean(params.graphqlUrl && params.zkAppAddress);
-
     try {
+      if (!DEPLOYMENT_CONFIG.zkAppAddress || !DEPLOYMENT_CONFIG.graphqlUrl) {
+        throw new Error('Deployment configuration is incomplete.');
+      }
+      const rentThresholdPence = poundsToPenceString(params.rentThreshold);
+      if (!UNSIGNED_INT_RE.test(params.listingId)) {
+        throw new Error('Listing ID must be an unsigned integer.');
+      }
+
       const attestationCopy: SignedIncomeAttestationJSON = { ...attestation };
       const proved = await workerClientRef.current.generateProof({
         attestation: attestationCopy,
-        zkAppAddress: activeZkApp,
-        rentThreshold: params.rentThreshold || '1500',
-        listingId: params.listingId || '1042',
-        minTimestamp: String(Date.now() - 30 * 24 * 60 * 60 * 1000),
+        zkAppAddress: DEPLOYMENT_CONFIG.zkAppAddress,
+        rentThreshold: rentThresholdPence,
+        listingId: params.listingId,
+        minTimestamp: attestation.timestamp,
         feePayerPublicKey: wallet.publicKey,
         senderPrivateKey: wallet.demoPrivateKey,
-        graphqlUrl: isLiveNetwork ? params.graphqlUrl : undefined,
-        proofsEnabled: isLiveNetwork,
+        graphqlUrl: DEPLOYMENT_CONFIG.graphqlUrl,
+        proofsEnabled: true,
+        allowLocalSimulation: false,
       });
 
-      let finalHash = `zk_local_${Date.now().toString(16)}`;
-      if (isLiveNetwork) {
-        finalHash =
-          wallet.mode === 'auro'
-            ? await broadcastWithAuro(proved.transactionJson, params.listingId)
-            : await workerClientRef.current.submitSignedTransaction(
-                proved.transactionJson,
-                params.graphqlUrl
-              );
-      } else {
-        setProgress({
-          requestId: 'local_submit',
-          stage: 'Completed',
-          progress: 100,
-          message: 'Proof verified & receipt recorded for landlord.',
-          elapsedMs: proved.proveDurationMs,
-        });
-      }
+      const finalHash =
+        wallet.mode === 'auro'
+          ? await broadcastWithAuro(proved.transactionJson, params.listingId)
+          : await workerClientRef.current.submitSignedTransaction(
+              proved.transactionJson,
+              DEPLOYMENT_CONFIG.graphqlUrl
+            );
 
       setTxHash(finalHash);
-      saveLocalVerificationReceipt({
-        listingId: params.listingId || '1042',
-        tenantPublicKey: wallet.publicKey,
-        zkAppAddress: activeZkApp,
-        transactionHash: finalHash,
-        verifiedAt: new Date().toISOString(),
-        network: isLiveNetwork ? 'mina-mesa' : 'local-demo',
-      });
+      setAttestation(null);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setBusy(false);
     }
   };
-
-  const requiredMin = Number(params.rentThreshold || 0) * 3;
 
   return (
     <div>
@@ -162,8 +260,8 @@ export const TenantView: React.FC<{
         <p className="hint">
           Listing <strong>#{params.listingId}</strong> &bull; Rent:{' '}
           <strong>£{params.rentThreshold}/mo</strong> &bull; Proves income &ge;{' '}
-          <strong>£{requiredMin.toLocaleString()}/mo</strong> with zero salary
-          disclosure.
+          <strong>{requiredMinLabel}/mo</strong> without disclosing your exact
+          salary on-chain or to the landlord.
         </p>
       </div>
 
@@ -177,7 +275,7 @@ export const TenantView: React.FC<{
 
         {wallet ? (
           <div className="mono-box">
-            <strong>{wallet.mode === 'auro' ? 'Auro Wallet' : 'Demo Wallet'}:</strong>{' '}
+            <strong>{wallet.mode === 'auro' ? 'Auro Wallet' : 'Demo Wallet (dev)'}:</strong>{' '}
             {wallet.publicKey}
           </div>
         ) : (
@@ -195,13 +293,15 @@ export const TenantView: React.FC<{
               >
                 Open in Auro Mobile
               </a>
-              <button
-                className="btn btn-secondary"
-                onClick={handleConnectDemoWallet}
-                disabled={busy}
-              >
-                Use Demo Wallet
-              </button>
+              {IS_DEV_BUILD && (
+                <button
+                  className="btn btn-secondary"
+                  onClick={handleConnectDemoWallet}
+                  disabled={busy}
+                >
+                  Use Dev Demo Wallet
+                </button>
+              )}
             </div>
           </>
         )}
@@ -209,42 +309,59 @@ export const TenantView: React.FC<{
 
       <div className="card">
         <div className="step-header">
-          <h2 style={{ margin: 0 }}>Step 2: Connect Bank (Oracle Bridge)</h2>
+          <h2 style={{ margin: 0 }}>Step 2: Server-Signed Income Attestation</h2>
           <span className={`step-pill ${attestation ? 'done' : ''}`}>
-            {attestation ? 'Signed' : 'Pending'}
+            {attestation ? 'Loaded' : 'Pending'}
           </span>
         </div>
-        <label className="field-label">
-          Open Banking Verified Monthly Salary (kept private on-device)
-        </label>
-        <input
-          className="input"
-          type="number"
-          inputMode="numeric"
-          value={mockSalary}
-          onChange={(e) => setMockSalary(e.target.value)}
-          disabled={!wallet || busy}
-        />
+
         <button
           className="btn"
           disabled={!wallet || busy}
-          onClick={handleConnectBankOracle}
+          onClick={handleFetchServerAttestation}
         >
-          {attestation ? 'Re-Fetch Signed Bank Attestation' : 'Fetch & Sign Bank Income'}
+          {attestation
+            ? 'Re-Fetch Signed Attestation'
+            : 'Fetch Bank Attestation (Oracle API)'}
         </button>
+
+        <details style={{ marginTop: 10 }}>
+          <summary className="hint" style={{ cursor: 'pointer' }}>
+            Paste signed attestation JSON manually (testing)
+          </summary>
+          <textarea
+            className="input"
+            rows={4}
+            style={{ marginTop: 8, fontFamily: 'monospace', fontSize: '0.75rem' }}
+            value={attestationInput}
+            onChange={(e) => setAttestationInput(e.target.value)}
+            placeholder='{"monthlyIncome":"450000","timestamp":"...","expiresAt":"...","nonce":"...","tenantPublicKey":"B62q...","signature":"7mX...","oraclePublicKey":"B62q..."}'
+            disabled={!wallet || busy}
+          />
+          <button
+            className="btn btn-secondary"
+            disabled={!wallet || !attestationInput.trim() || busy}
+            onClick={handleImportAttestation}
+          >
+            Validate &amp; Load Attestation
+          </button>
+        </details>
+
         {attestation && (
           <p className="hint" style={{ color: '#34d399' }}>
-            Oracle attestation signed for your wallet. Raw salary stays inside
-            local device memory only.
+            Attestation matched to your wallet and pinned oracle (expires{' '}
+            {new Date(Number(attestation.expiresAt)).toISOString()}). Your exact
+            salary stays off-chain and hidden from the landlord; it is held in
+            this browser tab&apos;s memory only while generating the proof.
           </p>
         )}
       </div>
 
       <div className="card">
         <div className="step-header">
-          <h2 style={{ margin: 0 }}>Step 3: Prove & Submit to Mina</h2>
+          <h2 style={{ margin: 0 }}>Step 3: Prove &amp; Submit to Mina</h2>
           <span className={`step-pill ${txHash ? 'done' : ''}`}>
-            {txHash ? 'Verified' : 'ZK Worker'}
+            {txHash ? 'Submitted' : 'ZK Worker'}
           </span>
         </div>
 
@@ -274,14 +391,25 @@ export const TenantView: React.FC<{
         {txHash && (
           <div style={{ marginTop: 10 }}>
             <div className="mono-box">
-              <strong>Verification Receipt:</strong> {txHash}
+              <strong>Transaction Hash:</strong>{' '}
+              <a
+                href={`https://minascan.io/devnet/tx/${encodeURIComponent(txHash)}`}
+                target="_blank"
+                rel="noreferrer"
+              >
+                {txHash}
+              </a>
             </div>
+            <p className="hint">
+              Once confirmed in a Devnet block (~2–4 mins), the landlord badge
+              updates automatically from on-chain events.
+            </p>
             <button
               className="btn btn-secondary"
               style={{ marginTop: 8 }}
               onClick={onProofVerified}
             >
-              View Landlord Verified Badge &rarr;
+              View Landlord On-Chain Status &rarr;
             </button>
           </div>
         )}

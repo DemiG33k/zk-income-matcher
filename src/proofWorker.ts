@@ -11,12 +11,13 @@ import {
 } from 'o1js';
 import {
   IncomeMatcher,
-  clearPrivateIncomeWitness,
-  withPrivateIncomeWitness,
+  VerificationSuccessfulEvent,
 } from './IncomeMatcher.js';
 import { OracleService } from './OracleService.js';
 import type {
+  FetchEventsPayload,
   MobileMemoryConfig,
+  OnChainVerificationEvent,
   ProofProgressStage,
   ProveIncomeRequestPayload,
   SubmitTransactionPayload,
@@ -26,6 +27,66 @@ import type {
 
 export interface WorkerMessageTarget {
   postMessage(message: WorkerOutboundMessage): void;
+}
+
+const UNSIGNED_INT_RE = /^\d+$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const MAX_UINT64 = (1n << 64n) - 1n;
+
+function parseUnsignedUInt64(raw: string, label: string): UInt64 {
+  if (!UNSIGNED_INT_RE.test(raw)) {
+    throw new Error(`Invalid ${label}: expected unsigned integer string`);
+  }
+  const value = BigInt(raw);
+  if (value > MAX_UINT64) {
+    throw new Error(`${label} exceeds UInt64 maximum`);
+  }
+  return UInt64.from(value);
+}
+
+function validateGraphqlUrl(rawUrl: string): string {
+  const parsed = new URL(rawUrl);
+  const isLoopback =
+    parsed.hostname === 'localhost' ||
+    parsed.hostname === '127.0.0.1' ||
+    parsed.hostname === '[::1]';
+  if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && isLoopback)) {
+    throw new Error(`Blocked insecure GraphQL endpoint protocol: ${parsed.protocol}`);
+  }
+  return parsed.toString();
+}
+
+async function verifySha256Hex(
+  bytes: Uint8Array,
+  expectedHex: string
+): Promise<boolean> {
+  const normalized = expectedHex.toLowerCase();
+  if (!SHA256_HEX_RE.test(normalized)) return false;
+
+  const subtle = (
+    (globalThis as Record<string, unknown>).crypto as
+      | {
+          subtle?: {
+            digest(alg: string, data: ArrayBuffer): Promise<ArrayBuffer>;
+          };
+        }
+      | undefined
+  )?.subtle;
+  if (!subtle) return false;
+
+  const exactBuffer =
+    bytes.byteOffset === 0 &&
+    bytes.byteLength === bytes.buffer.byteLength &&
+    bytes.buffer instanceof ArrayBuffer
+      ? bytes.buffer
+      : bytes.slice().buffer;
+
+  const digest = new Uint8Array(await subtle.digest('SHA-256', exactBuffer));
+  let hex = '';
+  for (const byte of digest) {
+    hex += byte.toString(16).padStart(2, '0');
+  }
+  return hex === normalized;
 }
 
 export function resolveMobileWorkerCount(
@@ -94,6 +155,7 @@ interface ZkCacheManifestEntry {
   persistentId: string;
   uniqueId: string;
   size?: number;
+  sha256?: string;
 }
 
 async function createBrowserCacheAdapter(
@@ -103,11 +165,11 @@ async function createBrowserCacheAdapter(
   const cachesApi = globals.caches as
     | {
         open(name: string): Promise<{
-          keys(): Promise<Array<{ url: string }>>;
           match(
             req: string
           ): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | undefined>;
           put(req: string, res: unknown): Promise<void>;
+          delete?(req: string): Promise<boolean>;
         }>;
       }
     | undefined;
@@ -136,32 +198,45 @@ async function createBrowserCacheAdapter(
     ? await cachesApi.open(cacheName).catch(() => undefined)
     : undefined;
 
-  if (cacheStorage) {
-    const requests = await cacheStorage.keys().catch(() => []);
-    for (const req of requests) {
-      const pathname = new URL(req.url).pathname;
-      const res = await cacheStorage.match(pathname).catch(() => undefined);
-      if (res) {
-        const buf = await res.arrayBuffer().catch(() => undefined);
-        if (buf) memoryMap.set(pathname, new Uint8Array(buf));
-      }
-    }
-  }
-
   if (fetchFn && origin && origin !== 'null') {
     try {
       const manifestRes = await fetchFn(`${origin}/zk-cache/manifest.json`);
       if (manifestRes.ok) {
         const entries = (await manifestRes.json()) as ZkCacheManifestEntry[];
         let loaded = 0;
+
         for (const entry of entries) {
-          const key = `/${entry.persistentId}/${entry.uniqueId}`;
-          if (memoryMap.has(key)) {
-            loaded++;
+          if (!entry.sha256 || !SHA256_HEX_RE.test(entry.sha256.toLowerCase())) {
+            console.warn(
+              `[zk-cache] Skipping ${entry.persistentId}: missing or invalid SHA-256 digest in manifest`
+            );
             continue;
           }
+
+          const key = `/${entry.persistentId}/${entry.uniqueId}`;
+
+          if (cacheStorage) {
+            const cachedRes = await cacheStorage.match(key).catch(() => undefined);
+            if (cachedRes) {
+              const cachedBuf = await cachedRes.arrayBuffer().catch(() => undefined);
+              if (cachedBuf) {
+                const cachedBytes = new Uint8Array(cachedBuf);
+                if (await verifySha256Hex(cachedBytes, entry.sha256)) {
+                  memoryMap.set(key, cachedBytes);
+                  loaded++;
+                  continue;
+                }
+                console.warn(
+                  `[zk-cache] SHA-256 mismatch in CacheStorage for ${entry.persistentId}; evicting`
+                );
+                await cacheStorage.delete?.(key).catch(() => undefined);
+              }
+            }
+          }
+
+          const cacheBust = entry.sha256.slice(0, 16);
           const fileRes = await fetchFn(
-            `${origin}/zk-cache/${encodeURIComponent(entry.persistentId)}`
+            `${origin}/zk-cache/${encodeURIComponent(entry.persistentId)}?v=${cacheBust}`
           );
           if (!fileRes.ok) {
             console.warn(
@@ -170,6 +245,12 @@ async function createBrowserCacheAdapter(
             continue;
           }
           const bytes = new Uint8Array(await fileRes.arrayBuffer());
+          if (!(await verifySha256Hex(bytes, entry.sha256))) {
+            console.warn(
+              `[zk-cache] SHA-256 verification failed for downloaded ${entry.persistentId}; ignoring`
+            );
+            continue;
+          }
           memoryMap.set(key, bytes);
           loaded++;
           if (cacheStorage && ResponseCtor) {
@@ -183,7 +264,10 @@ async function createBrowserCacheAdapter(
               .catch(() => undefined);
           }
         }
-        console.log(`[zk-cache] Ready: ${loaded}/${entries.length} artifacts loaded.`);
+
+        console.log(
+          `[zk-cache] Ready: ${loaded}/${entries.length} SHA-256 verified artifacts loaded.`
+        );
       } else {
         console.warn(
           `[zk-cache] manifest.json unavailable (HTTP ${manifestRes.status}).`
@@ -206,19 +290,9 @@ async function createBrowserCacheAdapter(
       return hit;
     },
     write({ persistentId, uniqueId }, data) {
+      // Keep runtime-generated entries in memory only; CacheStorage stores manifest-verified artifacts.
       const key = `/${persistentId}/${uniqueId}`;
-      const copy = data.slice();
-      memoryMap.set(key, copy);
-      if (cacheStorage && ResponseCtor) {
-        void cacheStorage
-          .put(
-            key,
-            new ResponseCtor(copy.slice(), {
-              headers: { 'Content-Type': 'application/octet-stream' },
-            })
-          )
-          .catch(() => undefined);
-      }
+      memoryMap.set(key, data.slice());
     },
   };
 }
@@ -229,7 +303,11 @@ export class ProofWorkerEngine {
     null;
   private cachedVkHash: string | null = null;
   private workersConfigured = false;
-  private configuredNetworkUrl: string | null = null;
+  private allowDemoWallet = false;
+  private configuredNetworkKey: string | null = null;
+  private localChain: Awaited<ReturnType<typeof Mina.LocalBlockchain>> | null = null;
+  private deployedLocalZkApps = new Set<string>();
+  private activeLocalZkApp?: PublicKey;
 
   constructor(target: WorkerMessageTarget) {
     this.target = target;
@@ -256,6 +334,9 @@ export class ProofWorkerEngine {
   }
 
   configureMemory(config?: MobileMemoryConfig): void {
+    if (config?.allowDemoWallet !== undefined) {
+      this.allowDemoWallet = config.allowDemoWallet;
+    }
     if (this.workersConfigured && config?.maxWasmWorkers === undefined) {
       return;
     }
@@ -289,7 +370,7 @@ export class ProofWorkerEngine {
         const useCache = config?.useBrowserCache ?? true;
         const cache = useCache
           ? await createBrowserCacheAdapter(
-              config?.cacheName ?? 'zk-income-matcher-v1'
+              config?.cacheName ?? 'zk-income-matcher-v2'
             )
           : undefined;
 
@@ -307,21 +388,20 @@ export class ProofWorkerEngine {
     return await this.compilePromise;
   }
 
-  private localChain: Awaited<ReturnType<typeof Mina.LocalBlockchain>> | null = null;
-  private deployedLocalZkApps = new Set<string>();
-
   private async ensureNetwork(
     graphqlUrl: string | undefined,
     proofsEnabled: boolean,
     senderPublicKey: PublicKey,
     zkAppPublicKey: PublicKey,
-    oraclePublicKey: PublicKey
+    oraclePublicKey: PublicKey,
+    allowLocalSimulation: boolean
   ): Promise<void> {
     if (graphqlUrl) {
-      if (this.configuredNetworkUrl !== graphqlUrl) {
-        const Network = Mina.Network({ mina: graphqlUrl });
+      const safeUrl = validateGraphqlUrl(graphqlUrl);
+      if (this.configuredNetworkKey?.split('|')[0] !== safeUrl) {
+        const Network = Mina.Network({ mina: safeUrl });
         Mina.setActiveInstance(Network);
-        this.configuredNetworkUrl = graphqlUrl;
+        this.configuredNetworkKey = `${safeUrl}|`;
       }
       await fetchAccount({ publicKey: zkAppPublicKey });
       await fetchAccount({ publicKey: senderPublicKey });
@@ -337,8 +417,14 @@ export class ProofWorkerEngine {
     }
 
     if (accountExistsOnActiveInstance) {
-      (this as unknown as { activeLocalZkApp?: PublicKey }).activeLocalZkApp = undefined;
+      this.activeLocalZkApp = undefined;
       return;
+    }
+
+    if (!allowLocalSimulation) {
+      throw new Error(
+        'Missing graphqlUrl: local blockchain simulation is disabled.'
+      );
     }
 
     if (!this.localChain) {
@@ -347,30 +433,98 @@ export class ProofWorkerEngine {
     }
 
     const faucet = this.localChain.testAccounts[0];
-    const zkAppKeyBase58 = `${zkAppPublicKey.toBase58()}:${oraclePublicKey.toBase58()}`;
+    const cacheKey = `${zkAppPublicKey.toBase58()}:${oraclePublicKey.toBase58()}`;
 
-    if (!this.deployedLocalZkApps.has(zkAppKeyBase58)) {
+    if (!this.deployedLocalZkApps.has(cacheKey)) {
       const zkAppPriv = PrivateKey.random();
+      const adminPriv = PrivateKey.random();
       const targetAddr = zkAppPriv.toPublicKey();
-      // Fund sender and deploy a local IncomeMatcher instance
       const setupTx = await Mina.transaction(faucet, async () => {
         const fundSender = AccountUpdate.createSigned(faucet);
-        fundSender.send({ to: senderPublicKey, amount: UInt64.from(10_000_000_000) });
+        fundSender.send({
+          to: senderPublicKey,
+          amount: UInt64.from(10_000_000_000),
+        });
         AccountUpdate.fundNewAccount(faucet, 2);
         const zkApp = new IncomeMatcher(targetAddr);
         await zkApp.deploy();
+        await zkApp.initialize(oraclePublicKey, adminPriv.toPublicKey());
       });
       await setupTx.prove();
       await setupTx.sign([faucet.key, zkAppPriv]).send();
 
-      const initTx = await Mina.transaction(faucet, async () => {
-        const zkApp = new IncomeMatcher(targetAddr);
-        await zkApp.initOracle(oraclePublicKey);
+      this.deployedLocalZkApps.add(cacheKey);
+      this.activeLocalZkApp = targetAddr;
+    }
+  }
+
+  async fetchVerificationEvents(
+    requestId: string,
+    payload: FetchEventsPayload
+  ): Promise<void> {
+    const startedAt = Date.now();
+    try {
+      const safeGraphql = validateGraphqlUrl(payload.graphqlUrl);
+      const safeArchive = validateGraphqlUrl(payload.archiveUrl);
+      const networkKey = `${safeGraphql}|${safeArchive}`;
+      if (this.configuredNetworkKey !== networkKey) {
+        Mina.setActiveInstance(
+          Mina.Network({ mina: safeGraphql, archive: safeArchive })
+        );
+        this.configuredNetworkKey = networkKey;
+      }
+
+      this.emitProgress(
+        requestId,
+        'Fetching Events',
+        40,
+        'Querying Mina archive node for VerificationSuccessful events...',
+        startedAt
+      );
+
+      const zkApp = new IncomeMatcher(PublicKey.fromBase58(payload.zkAppAddress));
+      const rawEvents = await zkApp.fetchEvents();
+
+      const events: OnChainVerificationEvent[] = rawEvents
+        .filter((ev) => ev.type === 'VerificationSuccessful')
+        .map((ev) => {
+          const data = ev.event.data as unknown as VerificationSuccessfulEvent;
+          const txInfo = (
+            ev.event as unknown as {
+              transactionInfo?: { transactionHash?: string };
+            }
+          ).transactionInfo;
+          return {
+            listingId: data.listingId.toString(),
+            tenantPublicKey: data.tenantPublicKey.toBase58(),
+            rentThreshold: data.rentThreshold.toString(),
+            minTimestamp: data.minTimestamp.toString(),
+            oracleVersion: data.oracleVersion.toString(),
+            transactionHash: txInfo?.transactionHash ?? '',
+            blockHeight: ev.blockHeight.toString(),
+          };
+        });
+
+      this.emitProgress(
+        requestId,
+        'Completed',
+        100,
+        `Loaded ${events.length} on-chain verification event(s).`,
+        startedAt
+      );
+
+      this.target.postMessage({
+        type: 'EVENTS_FETCHED',
+        requestId,
+        events,
       });
-      await initTx.prove();
-      await initTx.sign([faucet.key]).send();
-      this.deployedLocalZkApps.add(zkAppKeyBase58);
-      (this as unknown as { activeLocalZkApp: PublicKey }).activeLocalZkApp = targetAddr;
+    } catch (err) {
+      this.target.postMessage({
+        type: 'ERROR',
+        requestId,
+        stage: 'Fetching Events',
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   }
 
@@ -383,13 +537,15 @@ export class ProofWorkerEngine {
 
     try {
       if (
-        typeof (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === 'boolean' &&
+        typeof (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated ===
+          'boolean' &&
         !(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated
       ) {
         throw new Error(
-          'crossOriginIsolated is false on plain LAN HTTP. Open via http://localhost:5174 (SSH tunnel) or an HTTPS URL to enable o1js SharedArrayBuffer.'
+          'crossOriginIsolated is false. Open via http://localhost:5174 or HTTPS to enable o1js SharedArrayBuffer.'
         );
       }
+
       this.emitProgress(
         requestId,
         'Initializing Worker',
@@ -411,6 +567,19 @@ export class ProofWorkerEngine {
 
       const requestedZkApp = PublicKey.fromBase58(payload.zkAppAddress);
       const attestation = OracleService.deserialize(payload.attestation);
+      const rentThreshold = parseUnsignedUInt64(
+        payload.rentThreshold,
+        'rentThreshold (pence)'
+      );
+      if (!UNSIGNED_INT_RE.test(payload.listingId)) {
+        throw new Error('Invalid listingId: expected unsigned integer string');
+      }
+      const listingId = Field(payload.listingId);
+      const minTimestamp = parseUnsignedUInt64(
+        payload.minTimestamp ?? '0',
+        'minTimestamp'
+      );
+
       const senderPublicKey = payload.feePayerPublicKey
         ? PublicKey.fromBase58(payload.feePayerPublicKey)
         : attestation.payload.tenantPublicKey;
@@ -420,11 +589,12 @@ export class ProofWorkerEngine {
         proofsEnabled,
         senderPublicKey,
         requestedZkApp,
-        attestation.oraclePublicKey
+        attestation.oraclePublicKey,
+        payload.allowLocalSimulation === true
       );
       const zkAppPublicKey = payload.graphqlUrl
         ? requestedZkApp
-        : ((this as unknown as { activeLocalZkApp?: PublicKey }).activeLocalZkApp ?? requestedZkApp);
+        : (this.activeLocalZkApp ?? requestedZkApp);
 
       if (payload.graphqlUrl) {
         currentStage = 'Fetching Account';
@@ -451,33 +621,25 @@ export class ProofWorkerEngine {
       const proveStart = Date.now();
       const witness = OracleService.toPrivateIncomeWitness(attestation);
       const zkApp = new IncomeMatcher(zkAppPublicKey);
-      const fee = payload.fee ? UInt64.from(payload.fee) : undefined;
+      const fee = payload.fee ? parseUnsignedUInt64(payload.fee, 'fee') : undefined;
 
-      const transactionJson = await withPrivateIncomeWitness(
-        witness,
+      const tx = await Mina.transaction(
+        fee ? { sender: senderPublicKey, fee } : senderPublicKey,
         async () => {
-          const tx = await Mina.transaction(
-            fee ? { sender: senderPublicKey, fee } : senderPublicKey,
-            async () => {
-              await zkApp.verifyIncome(
-                Field(payload.rentThreshold),
-                Field(payload.listingId),
-                Field(payload.minTimestamp ?? '0')
-              );
-            }
+          await zkApp.verifyIncome(
+            rentThreshold,
+            listingId,
+            minTimestamp,
+            witness
           );
-          await tx.prove();
-
-          if (payload.senderPrivateKey) {
-            tx.sign([PrivateKey.fromBase58(payload.senderPrivateKey)]);
-          }
-          return tx.toJSON();
         }
       );
+      await tx.prove();
 
-      payload.attestation.incomeAmount = '0';
-      payload.attestation.signature = '';
-      clearPrivateIncomeWitness();
+      if (payload.senderPrivateKey) {
+        tx.sign([PrivateKey.fromBase58(payload.senderPrivateKey)]);
+      }
+      const transactionJson = tx.toJSON();
 
       const proveDurationMs = Date.now() - proveStart;
       let transactionHash: string | undefined;
@@ -518,13 +680,17 @@ export class ProofWorkerEngine {
         },
       });
     } catch (err) {
-      clearPrivateIncomeWitness();
       this.target.postMessage({
         type: 'ERROR',
         requestId,
         stage: currentStage,
         error: err instanceof Error ? err.message : String(err),
       });
+    } finally {
+      // Clear payload object references after use (does not erase immutable JS strings from heap).
+      payload.attestation.monthlyIncome = '0';
+      payload.attestation.nonce = '0';
+      payload.attestation.signature = '';
     }
   }
 
@@ -535,11 +701,12 @@ export class ProofWorkerEngine {
     const startedAt = Date.now();
     try {
       if (
-        typeof (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated === 'boolean' &&
+        typeof (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated ===
+          'boolean' &&
         !(globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated
       ) {
         throw new Error(
-          'crossOriginIsolated is false on plain LAN HTTP. Open via http://localhost:5174 (SSH tunnel) or an HTTPS URL to enable o1js SharedArrayBuffer.'
+          'crossOriginIsolated is false. Open via http://localhost:5174 or HTTPS to enable o1js SharedArrayBuffer.'
         );
       }
       this.emitProgress(
@@ -549,7 +716,13 @@ export class ProofWorkerEngine {
         'Submitting signed zero-knowledge transaction...',
         startedAt
       );
-      if (payload.graphqlUrl && this.configuredNetworkUrl !== payload.graphqlUrl) { Mina.setActiveInstance(Mina.Network({ mina: payload.graphqlUrl })); this.configuredNetworkUrl = payload.graphqlUrl; }
+      if (payload.graphqlUrl) {
+        const safeUrl = validateGraphqlUrl(payload.graphqlUrl);
+        if (this.configuredNetworkKey?.split('|')[0] !== safeUrl) {
+          Mina.setActiveInstance(Mina.Network({ mina: safeUrl }));
+          this.configuredNetworkKey = `${safeUrl}|`;
+        }
+      }
       const tx = Mina.Transaction.fromJSON(
         JSON.parse(payload.signedTransactionJson)
       );
@@ -607,6 +780,15 @@ export class ProofWorkerEngine {
         break;
       }
       case 'CREATE_DEMO_WALLET': {
+        if (!this.allowDemoWallet) {
+          this.target.postMessage({
+            type: 'ERROR',
+            requestId: msg.requestId,
+            stage: 'Initializing Worker',
+            error: 'Demo wallet generation is disabled in production builds.',
+          });
+          break;
+        }
         const key = PrivateKey.random();
         this.target.postMessage({
           type: 'DEMO_WALLET_CREATED',
@@ -617,29 +799,13 @@ export class ProofWorkerEngine {
         break;
       }
       case 'ATTEST_ORACLE': {
-        try {
-          const oracleKey = msg.payload.oraclePrivateKey
-            ? PrivateKey.fromBase58(msg.payload.oraclePrivateKey)
-            : PrivateKey.random();
-          const oracle = new OracleService(oracleKey);
-          const signed = await oracle.attestFromOpenBanking(
-            msg.payload.accountId,
-            PublicKey.fromBase58(msg.payload.tenantPublicKey),
-            { mockMonthlyIncome: msg.payload.mockMonthlyIncome }
-          );
-          this.target.postMessage({
-            type: 'ORACLE_ATTESTED',
-            requestId: msg.requestId,
-            attestation: OracleService.serialize(signed),
-          });
-        } catch (err) {
-          this.target.postMessage({
-            type: 'ERROR',
-            requestId: msg.requestId,
-            stage: 'Initializing Worker',
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
+        this.target.postMessage({
+          type: 'ERROR',
+          requestId: msg.requestId,
+          stage: 'Initializing Worker',
+          error:
+            'Browser-side oracle signing is disabled; fetch attestations from the server-side oracle.',
+        });
         break;
       }
       case 'PROVE_INCOME':
@@ -648,10 +814,15 @@ export class ProofWorkerEngine {
       case 'SUBMIT_TX':
         await this.submitTransaction(msg.requestId, msg.payload);
         break;
+      case 'FETCH_EVENTS':
+        await this.fetchVerificationEvents(msg.requestId, msg.payload);
+        break;
       case 'DISPOSE':
-        clearPrivateIncomeWitness();
         this.compilePromise = null;
         this.cachedVkHash = null;
+        this.localChain = null;
+        this.deployedLocalZkApps.clear();
+        this.activeLocalZkApp = undefined;
         this.target.postMessage({
           type: 'DISPOSED',
           requestId: msg.requestId,

@@ -5,8 +5,13 @@ import './styles.css';
 
 window.addEventListener('error', (e) => {
   const root = document.getElementById('root');
-  if (root && !root.innerHTML) {
-    root.innerHTML = `<pre style="color:#f87171;padding:16px;white-space:pre-wrap;">Runtime Error: ${e.message}</pre>`;
+  if (root && !root.hasChildNodes()) {
+    const pre = document.createElement('pre');
+    pre.style.color = '#f87171';
+    pre.style.padding = '16px';
+    pre.style.whiteSpace = 'pre-wrap';
+    pre.textContent = `Runtime Error: ${e.message}`;
+    root.appendChild(pre);
   }
 });
 

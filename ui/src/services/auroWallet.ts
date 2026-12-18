@@ -29,7 +29,7 @@ export function getAuroMobileDeepLink(dappUrl: string): string {
 export async function connectAuroWallet(): Promise<ConnectedWallet> {
   if (!window.mina) {
     throw new Error(
-      'Auro Wallet not detected. Open inside Auro Mobile browser or use Demo Wallet.'
+      'Auro Wallet not detected. Open this page in a browser with Auro Wallet installed.'
     );
   }
   const accounts = await window.mina.requestAccounts();
@@ -44,9 +44,10 @@ export async function broadcastWithAuro(
   listingId: string
 ): Promise<string> {
   if (!window.mina) throw new Error('Auro Wallet disconnected.');
+  const safeMemo = `ZK-Income #${listingId}`.slice(0, 32);
   const res = await window.mina.sendTransaction({
     transaction: provedTransactionJson,
-    feePayer: { fee: 0.1, memo: `ZK-Income Listing #${listingId}` },
+    feePayer: { fee: 0.1, memo: safeMemo },
   });
   return res.hash;
 }

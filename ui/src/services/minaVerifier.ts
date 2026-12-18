@@ -1,96 +1,110 @@
+import type { OnChainVerificationEvent } from '../../../src/proofWorkerTypes.js';
+
 export interface VerificationReceipt {
   listingId: string;
   tenantPublicKey: string;
   zkAppAddress: string;
+  rentThresholdPence: string;
+  minTimestampMs: string;
+  oracleVersion: string;
   transactionHash: string;
-  verifiedAt: string;
-  network: 'local-demo' | 'mina-mesa';
+  blockHeight: string;
 }
 
-const STORAGE_KEY = 'zk_income_matcher_receipts_v1';
+const POUNDS_RE = /^(\d+)(?:\.(\d{1,2}))?$/;
+const UNSIGNED_INT_RE = /^\d+$/;
+const MS_PER_DAY = 86_400_000n;
+const MAX_FUTURE_SKEW_MS = 5n * 60n * 1000n;
 
-export function saveLocalVerificationReceipt(
-  receipt: VerificationReceipt
-): void {
-  const existing = loadLocalVerificationReceipts();
-  const filtered = existing.filter(
-    (r) =>
-      !(
-        r.listingId === receipt.listingId &&
-        r.tenantPublicKey === receipt.tenantPublicKey
-      )
-  );
-  localStorage.setItem(STORAGE_KEY, JSON.stringify([receipt, ...filtered]));
+export function poundsToPenceString(raw: string): string {
+  const trimmed = raw.trim();
+  const match = POUNDS_RE.exec(trimmed);
+  if (!match) {
+    throw new Error(
+      'Monthly rent must be a positive GBP amount with up to 2 decimal places.'
+    );
+  }
+  const pounds = BigInt(match[1]);
+  const pence = (match[2] ?? '').padEnd(2, '0');
+  const total = pounds * 100n + BigInt(pence);
+  if (total <= 0n) {
+    throw new Error('Monthly rent must be greater than zero.');
+  }
+  return total.toString();
 }
 
-export function loadLocalVerificationReceipts(): VerificationReceipt[] {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? (JSON.parse(raw) as VerificationReceipt[]) : [];
-  } catch {
-    return [];
-  }
+export function formatPenceAsPounds(raw: string): string {
+  if (!UNSIGNED_INT_RE.test(raw)) return raw;
+  const total = BigInt(raw);
+  const pounds = total / 100n;
+  const pence = (total % 100n).toString().padStart(2, '0');
+  return `£${pounds.toLocaleString('en-GB')}.${pence}`;
 }
 
-export async function checkListingVerificationStatus(params: {
-  listingId: string;
-  tenantPublicKey?: string;
-  zkAppAddress?: string;
-  graphqlUrl?: string;
-}): Promise<VerificationReceipt | null> {
-  const localMatch = loadLocalVerificationReceipts().find(
-    (r) =>
-      r.listingId === params.listingId &&
-      (!params.tenantPublicKey ||
-        r.tenantPublicKey === params.tenantPublicKey.trim())
-  );
-  if (localMatch) {
-    return localMatch;
+export function filterVerifiedEvents(
+  events: OnChainVerificationEvent[],
+  criteria: {
+    listingId: string;
+    expectedRentPence: string;
+    maxAgeDays: number;
+    minOracleVersion: string;
+    zkAppAddress: string;
+    tenantPublicKey?: string;
+    nowMs?: bigint;
   }
+): VerificationReceipt | null {
+  const listingId = criteria.listingId.trim();
+  if (!UNSIGNED_INT_RE.test(listingId)) return null;
+  if (!UNSIGNED_INT_RE.test(criteria.expectedRentPence)) return null;
+  if (!UNSIGNED_INT_RE.test(criteria.minOracleVersion)) return null;
 
-  if (!params.graphqlUrl || !params.zkAppAddress) {
-    return null;
-  }
+  const expectedRent = BigInt(criteria.expectedRentPence);
+  const minOracleVersion = BigInt(criteria.minOracleVersion);
+  const nowMs = criteria.nowMs ?? BigInt(Date.now());
+  const cutoffMs =
+    nowMs - BigInt(Math.max(1, Math.floor(criteria.maxAgeDays))) * MS_PER_DAY;
+  const tenantFilter = criteria.tenantPublicKey?.trim() || '';
 
-  const query = `
-    query FetchVerificationEvents($address: String!) {
-      events(input: { address: $address }) {
-        eventData {
-          data
-          transactionInfo { hash }
-        }
+  const matching = events
+    .filter((ev) => {
+      if (ev.listingId !== listingId) return false;
+      if (tenantFilter && ev.tenantPublicKey !== tenantFilter) return false;
+      if (
+        !UNSIGNED_INT_RE.test(ev.rentThreshold) ||
+        !UNSIGNED_INT_RE.test(ev.minTimestamp) ||
+        !UNSIGNED_INT_RE.test(ev.oracleVersion)
+      ) {
+        return false;
       }
-    }
-  `;
-
-  try {
-    const res = await fetch(params.graphqlUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query,
-        variables: { address: params.zkAppAddress },
-      }),
+      if (BigInt(ev.rentThreshold) < expectedRent) return false;
+      if (BigInt(ev.oracleVersion) < minOracleVersion) return false;
+      const minTs = BigInt(ev.minTimestamp);
+      if (minTs < cutoffMs || minTs > nowMs + MAX_FUTURE_SKEW_MS) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const tsDiff = BigInt(b.minTimestamp) - BigInt(a.minTimestamp);
+      if (tsDiff !== 0n) return tsDiff > 0n ? 1 : -1;
+      const blkA = UNSIGNED_INT_RE.test(a.blockHeight)
+        ? BigInt(a.blockHeight)
+        : 0n;
+      const blkB = UNSIGNED_INT_RE.test(b.blockHeight)
+        ? BigInt(b.blockHeight)
+        : 0n;
+      return blkB > blkA ? 1 : blkB < blkA ? -1 : 0;
     });
-    const json = await res.json();
-    const blocks = json?.data?.events ?? [];
-    for (const blk of blocks) {
-      for (const ev of blk.eventData ?? []) {
-        const data: string[] = ev.data ?? [];
-        if (data[0] === params.listingId) {
-          return {
-            listingId: params.listingId,
-            tenantPublicKey: params.tenantPublicKey ?? 'Verified On-Chain',
-            zkAppAddress: params.zkAppAddress,
-            transactionHash: ev.transactionInfo?.hash ?? 'on-chain-event',
-            verifiedAt: new Date().toISOString(),
-            network: 'mina-mesa',
-          };
-        }
-      }
-    }
-  } catch {
-    return null;
-  }
-  return null;
+
+  const best = matching[0];
+  if (!best) return null;
+
+  return {
+    listingId: best.listingId,
+    tenantPublicKey: best.tenantPublicKey,
+    zkAppAddress: criteria.zkAppAddress,
+    rentThresholdPence: best.rentThreshold,
+    minTimestampMs: best.minTimestamp,
+    oracleVersion: best.oracleVersion,
+    transactionHash: best.transactionHash,
+    blockHeight: best.blockHeight,
+  };
 }

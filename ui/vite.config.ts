@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,6 +12,13 @@ interface ManifestEntry {
   persistentId: string;
   uniqueId: string;
   size: number;
+  sha256: string;
+}
+
+function sha256File(filePath: string): string {
+  const hash = crypto.createHash('sha256');
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest('hex');
 }
 
 function buildCacheManifest(dir: string): ManifestEntry[] {
@@ -26,12 +34,17 @@ function buildCacheManifest(dir: string): ManifestEntry[] {
     if (!stat.isFile()) continue;
     const uniqueId = fs.readFileSync(headerPath, 'utf8').trim();
     if (!uniqueId) continue;
-    entries.push({ persistentId, uniqueId, size: stat.size });
+    entries.push({
+      persistentId,
+      uniqueId,
+      size: stat.size,
+      sha256: sha256File(dataPath),
+    });
   }
   return entries;
 }
 
-function crossOriginIsolation(): Plugin {
+function securityAndIsolationHeaders(): Plugin {
   const applyHeaders = (
     _req: unknown,
     res: { setHeader: (name: string, value: string) => void },
@@ -40,11 +53,14 @@ function crossOriginIsolation(): Plugin {
     res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
     res.setHeader('Cross-Origin-Embedder-Policy', 'require-corp');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'no-referrer');
     next();
   };
 
   return {
-    name: 'cross-origin-isolation',
+    name: 'security-and-isolation-headers',
     configureServer(server) {
       server.middlewares.use(applyHeaders);
     },
@@ -103,6 +119,7 @@ function serveZkCache(): Plugin {
     res.setHeader('Content-Length', String(stat.size));
     res.setHeader('Cache-Control', 'public, max-age=3600');
     res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
 
     if (req.method === 'HEAD') {
       res.end();
@@ -149,7 +166,7 @@ function serveZkCache(): Plugin {
 }
 
 export default defineConfig({
-  plugins: [react(), crossOriginIsolation(), serveZkCache()],
+  plugins: [react(), securityAndIsolationHeaders(), serveZkCache()],
   resolve: {
     alias: {
       o1js: path.resolve(__dirname, '../node_modules/o1js'),
@@ -159,9 +176,11 @@ export default defineConfig({
     global: 'globalThis',
   },
   server: {
+    host: '127.0.0.1',
     port: 5174,
   },
   preview: {
+    host: '127.0.0.1',
     port: 5174,
   },
   worker: {

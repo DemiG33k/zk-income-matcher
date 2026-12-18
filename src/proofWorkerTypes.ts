@@ -4,6 +4,7 @@ export type ProofProgressStage =
   | 'Initializing Worker'
   | 'Compiling Circuit'
   | 'Fetching Account'
+  | 'Fetching Events'
   | 'Generating Proof'
   | 'Submitting Transaction'
   | 'Completed'
@@ -25,12 +26,13 @@ export interface MobileMemoryConfig {
   useBrowserCache?: boolean;
   cacheName?: string;
   idleTimeoutMs?: number;
+  allowDemoWallet?: boolean;
 }
 
 export interface ProveIncomeRequestPayload {
   attestation: SignedIncomeAttestationJSON;
   zkAppAddress: string;
-  rentThreshold: string;
+  rentThreshold: string; // Integer pence (e.g. "150000" for £1,500.00)
   listingId: string;
   minTimestamp?: string;
   feePayerPublicKey?: string;
@@ -39,6 +41,7 @@ export interface ProveIncomeRequestPayload {
   proofsEnabled?: boolean;
   senderPrivateKey?: string;
   autoSubmit?: boolean;
+  allowLocalSimulation?: boolean;
 }
 
 export interface SubmitTransactionPayload {
@@ -46,6 +49,23 @@ export interface SubmitTransactionPayload {
   graphqlUrl?: string;
 }
 
+export interface FetchEventsPayload {
+  zkAppAddress: string;
+  graphqlUrl: string;
+  archiveUrl: string;
+}
+
+export interface OnChainVerificationEvent {
+  listingId: string;
+  tenantPublicKey: string;
+  rentThreshold: string; // Integer pence
+  minTimestamp: string; // Unix epoch ms
+  oracleVersion: string;
+  transactionHash: string;
+  blockHeight: string;
+}
+
+/** @deprecated Browser-side oracle signing is disabled; use the server-side oracle API. */
 export interface AttestOraclePayload {
   accountId: string;
   tenantPublicKey: string;
@@ -82,6 +102,11 @@ export type WorkerInboundMessage =
       type: 'SUBMIT_TX';
       requestId: string;
       payload: SubmitTransactionPayload;
+    }
+  | {
+      type: 'FETCH_EVENTS';
+      requestId: string;
+      payload: FetchEventsPayload;
     }
   | {
       type: 'DISPOSE';
@@ -139,6 +164,11 @@ export type WorkerOutboundMessage =
       type: 'SUBMITTED';
       requestId: string;
       transactionHash: string;
+    }
+  | {
+      type: 'EVENTS_FETCHED';
+      requestId: string;
+      events: OnChainVerificationEvent[];
     }
   | {
       type: 'DISPOSED';

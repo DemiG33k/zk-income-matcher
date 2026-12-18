@@ -2,9 +2,8 @@ export {
   IncomeMatcher,
   VerificationSuccessfulEvent,
   PrivateIncomeWitness,
-  setPrivateIncomeWitness,
-  clearPrivateIncomeWitness,
-  withPrivateIncomeWitness,
+  ATTESTATION_DOMAIN,
+  ROTATION_DOMAIN,
 } from './IncomeMatcher.js';
 export {
   OracleService,
@@ -33,6 +32,8 @@ export type {
   MobileMemoryConfig,
   ProveIncomeRequestPayload,
   SubmitTransactionPayload,
+  FetchEventsPayload,
+  OnChainVerificationEvent,
   WorkerInboundMessage,
   WorkerOutboundMessage,
   ProveIncomeResult,

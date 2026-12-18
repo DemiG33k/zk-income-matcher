@@ -5,6 +5,14 @@ import { DebugConsole } from './components/DebugConsole.js';
 import { LandlordView, ListingParams } from './components/LandlordView.js';
 import { TenantView } from './components/TenantView.js';
 
+function sanitizeListingId(raw: string | null): string {
+  return raw && /^\d+$/.test(raw) ? raw : '1042';
+}
+
+function sanitizeRentPounds(raw: string | null): string {
+  return raw && /^\d+(\.\d{1,2})?$/.test(raw) && Number(raw) > 0 ? raw : '1500';
+}
+
 export const App: React.FC = () => {
   const search = new URLSearchParams(window.location.search);
   const initialMode = search.get('mode') === 'tenant' ? 'tenant' : 'landlord';
@@ -12,12 +20,23 @@ export const App: React.FC = () => {
   const [role, setRole] = useState<'landlord' | 'tenant'>(initialMode);
   const [logs, setLogs] = useState<WorkerDebugLog[]>([]);
   const [params, setParams] = useState<ListingParams>({
-    listingId: search.get('l') ?? '1042',
-    rentThreshold: search.get('r') ?? '1500',
-    zkAppAddress: search.get('z') || DEPLOYMENT_CONFIG.zkAppAddress,
-    oraclePublicKey: search.get('o') || DEPLOYMENT_CONFIG.oraclePublicKey,
-    graphqlUrl: search.get('g') || DEPLOYMENT_CONFIG.graphqlUrl,
+    listingId: sanitizeListingId(search.get('l')),
+    rentThreshold: sanitizeRentPounds(search.get('r')),
+    // Always pinned to compiled deployment config (ignore ?z, ?o, ?g URL overrides).
+    zkAppAddress: DEPLOYMENT_CONFIG.zkAppAddress,
+    oraclePublicKey: DEPLOYMENT_CONFIG.oraclePublicKey,
+    graphqlUrl: DEPLOYMENT_CONFIG.graphqlUrl,
   });
+
+  const handleChangeParams = useCallback((next: ListingParams) => {
+    setParams({
+      listingId: next.listingId,
+      rentThreshold: next.rentThreshold,
+      zkAppAddress: DEPLOYMENT_CONFIG.zkAppAddress,
+      oraclePublicKey: DEPLOYMENT_CONFIG.oraclePublicKey,
+      graphqlUrl: DEPLOYMENT_CONFIG.graphqlUrl,
+    });
+  }, []);
 
   const pushLog = useCallback((entry: WorkerDebugLog) => {
     setLogs((prev) => [...prev.slice(-99), entry]);
@@ -58,10 +77,8 @@ export const App: React.FC = () => {
           <h1 className="brand-title">ZK-Income Matcher</h1>
           <p className="brand-sub">Mina Protocol &bull; Private 3x Rent Proof</p>
         </div>
-        <span className={`status-badge ${params.zkAppAddress && params.graphqlUrl ? "verified" : "unverified"}`}>
-          {params.zkAppAddress && params.graphqlUrl
-            ? `Live: ${DEPLOYMENT_CONFIG.network || "devnet"}`
-            : "Local Demo"}
+        <span className="status-badge verified">
+          {`Live: ${DEPLOYMENT_CONFIG.network || 'devnet'}`}
         </span>
       </header>
 
@@ -83,7 +100,7 @@ export const App: React.FC = () => {
       {role === 'landlord' ? (
         <LandlordView
           params={params}
-          onChangeParams={setParams}
+          onChangeParams={handleChangeParams}
           onSwitchToTenant={() => {
             pushLog({
               source: 'main',
@@ -93,6 +110,7 @@ export const App: React.FC = () => {
             });
             setRole('tenant');
           }}
+          onDebugLog={pushLog}
         />
       ) : (
         <TenantView
