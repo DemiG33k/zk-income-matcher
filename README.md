@@ -56,3 +56,18 @@ docker compose -f docker-compose.yml up -d
 4. `npm run ui:build && docker compose -f docker-compose.yml up -d --force-recreate`.
 
 Optional `.env` overrides: `MINA_NETWORK`, `MINA_GRAPHQL_URL`, `MINA_ARCHIVE_URL`, `MINA_TX_FEE`.
+
+## Testing Step 2: Generating a Signed Attestation JSON
+
+The browser **cannot** generate the attestation JSON for Step 2. Signing requires `ORACLE_PRIVATE_KEY`, which stays server-side so tenants cannot forge salaries and bypass the proof.
+
+- **Outside testers on the live Devnet URL:** Without this instance's `ORACLE_PRIVATE_KEY`, you cannot sign a valid attestation for `B62qoPjGDju6GsVHboC4HeHjXpmP4wRSjsLn47cwchNSmnnVCVDSS2n`. Deploy your own instance first until an Open Banking OAuth flow (or gated demo endpoint) is enabled.
+- **Self-hosters / local testing:** Run the helper on the server holding `keys/devnet-keys.json` (or with `ORACLE_PRIVATE_KEY` in env):
+
+```bash
+npm run -s attest:test -- <TENANT_PUBLIC_KEY> 5400
+```
+
+Copy the single-line JSON output (stdout), expand **Paste signed attestation JSON manually (testing)** under Step 2, paste it in, and click **Validate & Load Attestation**. Omit the salary argument to default to `£5400/mo` (clears up to £1,800/mo rent at 3x).
+
+> **Security note:** Never paste `ORACLE_PRIVATE_KEY` into the browser or commit `keys/devnet-keys.json`.
